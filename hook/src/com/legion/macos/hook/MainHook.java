@@ -1,0 +1,2218 @@
+package com.legion.macos.hook;
+
+import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.database.ContentObserver;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MenuItem;
+import android.view.SurfaceControl;
+import android.view.SurfaceControlViewHost;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.TextView;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+public class MainHook implements IXposedHookLoadPackage {
+    private static final String TAG = "ZuiMacOSHook";
+    private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
+    private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
+    private static final int TAG_WINDOW_DONE = 0x5A4D0001;
+    private static final int TAG_MACOS_DOCK_ITEM = 0x5A4D0009;
+    private static final int TAG_CENTER_LISTENER = 0x5A4D000A;
+    private static final int TAG_ROOT_CENTER_LISTENER = 0x5A4D000B;
+
+    private static volatile Context sSysUiContext = null;
+    private static volatile View sWorkNavDock = null;
+    private static volatile boolean sPcObserverRegistered = false;
+    private static volatile Class<?> sOvDesktopCls = null;
+    private static volatile Class<?> sOvcPcModeUtilsCls = null;
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
+            XposedBridge.log(TAG + " v2.3.2: Loaded inside system_server (" + lpparam.packageName + ")");
+            hookSystemServerPcRotation(lpparam.classLoader);
+            return;
+        }
+        if ("com.android.systemui".equals(lpparam.packageName)) {
+            XposedBridge.log(TAG + " v2.3.2: Loaded inside com.android.systemui");
+            hookWindowDecor(lpparam.classLoader);
+            hookBarBackground(lpparam.classLoader);
+            hookPcDock(lpparam.classLoader);
+            return;
+        }
+        if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
+            XposedBridge.log(TAG + " v2.3.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder)");
+            hookMaterialFilesFinderGrid(lpparam.classLoader);
+        }
+    }
+
+    // =========================================================================
+    // PART A: system_server (android) — Unlock Portrait & Smart Freeform Bounds
+    // =========================================================================
+
+    private static boolean isUnderPcDesktopMode(ClassLoader cl) {
+        try {
+            if (sOvDesktopCls == null) {
+                sOvDesktopCls = XposedHelpers.findClassIfExists("com.android.server.wm.OVDesktopController", cl);
+            }
+            if (sOvDesktopCls == null) return false;
+            Object res = XposedHelpers.callStaticMethod(sOvDesktopCls, "isUnderPcDesktopMode");
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void hookSystemServerPcRotation(ClassLoader cl) {
+        // 1. DisplayContent.getOrientation(): remove hardcoded SCREEN_ORIENTATION_LANDSCAPE in PC Mode
+        try {
+            Class<?> dcCls = XposedHelpers.findClassIfExists("com.android.server.wm.DisplayContent", cl);
+            if (dcCls != null) {
+                XposedHelpers.findAndHookMethod(dcCls, "getOrientation", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            Object dc = param.thisObject;
+                            if (dc == null) return;
+                            int displayId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
+                            if (displayId != 0) return;
+
+                            Object top = null;
+                            try {
+                                top = XposedHelpers.callMethod(dc, "topRunningActivity", true);
+                            } catch (Throwable ignored) {
+                                try { top = XposedHelpers.callMethod(dc, "topRunningActivity"); } catch (Throwable ignored2) {}
+                            }
+
+                            if (top == null) {
+                                param.setResult(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                                return;
+                            }
+
+                            String pkg = null;
+                            try { pkg = (String) XposedHelpers.getObjectField(top, "packageName"); } catch (Throwable ignored) {}
+                            int winMode = 0;
+                            try { winMode = (Integer) XposedHelpers.callMethod(top, "getWindowingMode"); } catch (Throwable ignored) {}
+                            int reqOri = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                            try { reqOri = (Integer) XposedHelpers.callMethod(top, "getRequestedOrientation"); } catch (Throwable ignored) {}
+
+                            // Desktop launcher, Launchpad, or Freeform windows: always allow full Portrait/Landscape
+                            if ("com.zui.desktoplauncher".equals(pkg)
+                                    || "com.zui.launcher".equals(pkg)
+                                    || winMode == 5 /* WINDOWING_MODE_FREEFORM */) {
+                                param.setResult(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                                return;
+                            }
+
+                            // Fullscreen app: honor explicit SENSOR_LANDSCAPE / REVERSE_LANDSCAPE (e.g. games),
+                            // but unlock ZUI's blanket PC Mode SCREEN_ORIENTATION_LANDSCAPE (0) override!
+                            if (reqOri == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_USER
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_BEHIND
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                                    || reqOri == ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                                    || reqOri == -2 /* SCREEN_ORIENTATION_UNSET */) {
+                                param.setResult(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                            } else {
+                                param.setResult(reqOri);
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " DisplayContent.getOrientation hook err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked DisplayContent.getOrientation (Portrait PC Mode unlocked)");
+
+                // Auto-clamp ALREADY-OPEN Freeform windows cleanly inside new display bounds when rotating Landscape <-> Portrait
+                XposedBridge.hookAllMethods(dcCls, "applyRotation", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            Object dc = param.thisObject;
+                            if (dc == null) return;
+                            int displayId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
+                            if (displayId != 0) return;
+                            Object dbObj = XposedHelpers.callMethod(dc, "getBounds");
+                            if (!(dbObj instanceof Rect)) return;
+                            Rect db = (Rect) dbObj;
+                            int dw = db.width();
+                            int dh = db.height();
+                            if (dw <= 0 || dh <= 0) return;
+
+                            Object tda = XposedHelpers.callMethod(dc, "getDefaultTaskDisplayArea");
+                            if (tda == null) return;
+                            int childCount = (Integer) XposedHelpers.callMethod(tda, "getChildCount");
+                            int safeLeft = 28;
+                            int safeRight = dw - 28;
+                            int safeTop = 140;
+                            int safeBottom = dh - 156;
+                            int maxW = (dh > dw) ? Math.round(dw * 0.90f) : (safeRight - safeLeft);
+                            int maxH = safeBottom - safeTop;
+                            if (maxW <= 200 || maxH <= 200) return;
+
+                            for (int i = 0; i < childCount; i++) {
+                                Object child = XposedHelpers.callMethod(tda, "getChildAt", i);
+                                if (child == null) continue;
+                                Object isFf = null;
+                                try { isFf = XposedHelpers.callMethod(child, "inFreeformWindowingMode"); } catch (Throwable ignored) {}
+                                if (!Boolean.TRUE.equals(isFf)) continue;
+                                Object curBoundsObj = XposedHelpers.callMethod(child, "getBounds");
+                                if (!(curBoundsObj instanceof Rect)) continue;
+                                Rect orig = (Rect) curBoundsObj;
+                                if (orig.isEmpty()) continue;
+                                Rect r = new Rect(orig);
+                                if (r.width() > maxW) r.right = r.left + maxW;
+                                if (r.height() > maxH) r.bottom = r.top + maxH;
+                                if (r.right > safeRight) r.offset(safeRight - r.right, 0);
+                                if (r.left < safeLeft) r.offset(safeLeft - r.left, 0);
+                                if (r.bottom > safeBottom) r.offset(0, safeBottom - r.bottom);
+                                if (r.top < safeTop) r.offset(0, safeTop - r.top);
+                                if (!r.equals(orig)) {
+                                    XposedHelpers.callMethod(child, "setBounds", r);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked DisplayContent.applyRotation (auto-clamp live Freeform bounds on rotation)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " DisplayContent hook init err: " + t);
+        }
+
+        // 2. PcModeBlackAnimation: stop freezing rotation to ROTATION_90 and prevent black-surface stall when entering from Portrait
+        try {
+            Class<?> animCls = XposedHelpers.findClassIfExists("com.android.server.wm.PcModeBlackAnimation", cl);
+            if (animCls != null) {
+                XposedBridge.hookAllMethods(animCls, "fixOrientation", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        // Preserve user's Auto-Rotate and Portrait/Landscape orientation across PC Mode transitions
+                        param.setResult(null);
+                    }
+                });
+                XposedBridge.hookAllMethods(animCls, "showSurfaceAnimation", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0])) {
+                                // Hide mBlackSurfaceControl immediately when entering from Portrait (no landscape snap wait)
+                                XposedHelpers.callMethod(param.thisObject, "updateDisplayRotation", 1);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.hookAllMethods(animCls, "hideSurfaceAnimation", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object tx = XposedHelpers.getObjectField(param.thisObject, "mTransaction");
+                            Object blackSc = XposedHelpers.getObjectField(param.thisObject, "mBlackSurfaceControl");
+                            if (tx != null && blackSc != null) {
+                                Object resTx = XposedHelpers.callMethod(tx, "hide", blackSc);
+                                if (resTx != null) XposedHelpers.callMethod(resTx, "apply");
+                                else XposedHelpers.callMethod(tx, "apply");
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked PcModeBlackAnimation (no forced landscape freeze / safe portrait entry)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " PcModeBlackAnimation hook init err: " + t);
+        }
+
+        // 3. OVDesktopController: Portrait-safe & Dock-safe Freeform window sizing/clamping
+        try {
+            Class<?> ovCls = XposedHelpers.findClassIfExists("com.android.server.wm.OVDesktopController", cl);
+            if (ovCls != null) {
+                sOvDesktopCls = ovCls;
+                XposedBridge.hookAllMethods(ovCls, "getDefaultFreeformSizeInternal", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            if (param.args == null || param.args.length < 4) return;
+                            Object tda = param.args[0];
+                            if (!(param.args[3] instanceof Rect) || tda == null) return;
+                            Rect out = (Rect) param.args[3];
+                            Rect stable = new Rect();
+                            try {
+                                XposedHelpers.callMethod(tda, "getStableRect", stable);
+                            } catch (Throwable ignored) {
+                                Object b = XposedHelpers.callMethod(tda, "getBounds");
+                                if (b instanceof Rect) stable.set((Rect) b);
+                            }
+                            int sw = stable.width();
+                            int sh = stable.height();
+                            if (sw <= 0 || sh <= 0) return;
+
+                            int w = out.width();
+                            int h = out.height();
+                            if (sh > sw) {
+                                // Portrait PC Mode (e.g. 1600x2560): prevent landscape-wide overflow
+                                int maxW = Math.round(sw * 0.90f);
+                                int minW = Math.round(sw * 0.72f);
+                                int maxH = Math.round(sh * 0.66f);
+                                int minH = Math.round(sh * 0.44f);
+                                w = Math.max(minW, Math.min(w > 0 ? w : maxW, maxW));
+                                h = Math.max(minH, Math.min(h > 0 ? h : maxH, maxH));
+                                out.set(0, 0, w, h);
+                            } else {
+                                // Landscape PC Mode: keep comfortable height so window clears Menu Bar & Dock
+                                int maxH = Math.round(sh * 0.74f);
+                                if (h > maxH) {
+                                    out.set(0, 0, w, maxH);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+
+                XposedBridge.hookAllMethods(ovCls, "getPcModeFreeformTaskBounds", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            Object res = param.getResult();
+                            if (!(res instanceof Rect)) return;
+                            Rect r = (Rect) res;
+                            Object rwc = XposedHelpers.getObjectField(param.thisObject, "mRootWindowContainer");
+                            if (rwc == null) return;
+                            Object dc = XposedHelpers.callMethod(rwc, "getDisplayContent", 0);
+                            if (dc == null) return;
+                            Object dbObj = XposedHelpers.callMethod(dc, "getBounds");
+                            if (!(dbObj instanceof Rect)) return;
+                            Rect db = (Rect) dbObj;
+                            int dw = db.width();
+                            int dh = db.height();
+                            if (dw <= 0 || dh <= 0) return;
+
+                            int safeLeft = 28;
+                            int safeRight = dw - 28;
+                            int safeTop = 140;        // clears 26dp macOS Top Menu Bar + 48dp auto-hide guard
+                            int safeBottom = dh - 156; // clear 124px Floating macOS Dock + breathing room
+                            int maxW = safeRight - safeLeft;
+                            int maxH = safeBottom - safeTop;
+                            if (maxW <= 200 || maxH <= 200) return;
+
+                            if (r.width() > maxW) r.right = r.left + maxW;
+                            if (r.height() > maxH) r.bottom = r.top + maxH;
+                            if (r.right > safeRight) r.offset(safeRight - r.right, 0);
+                            if (r.left < safeLeft) r.offset(safeLeft - r.left, 0);
+                            if (r.bottom > safeBottom) r.offset(0, safeBottom - r.bottom);
+                            if (r.top < safeTop) r.offset(0, safeTop - r.top);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked OVDesktopController freeform sizing & workspace clamping");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " OVDesktopController hook init err: " + t);
+        }
+
+        // 4. LaunchParamsController.calculate:
+        //    (a) Prevent stale Tablet-Mode / previous-maximize windowing_mode=1 XML from trapping newly opened apps in Fullscreen without window frame
+        //    (b) Clamp ALL persisted & calculated freeform bounds into Portrait/Landscape & MenuBar/Dock-safe workspace
+        try {
+            Class<?> lpcCls = XposedHelpers.findClassIfExists("com.android.server.wm.LaunchParamsController", cl);
+            if (lpcCls != null) {
+                XposedBridge.hookAllMethods(lpcCls, "calculate", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            if (param.args == null || param.args.length < 8) return;
+                            Object task = param.args[0];
+                            Object activity = param.args[2];
+                            Object options = param.args[4];
+                            int phase = (param.args[6] instanceof Integer) ? (Integer) param.args[6] : 3;
+                            Object outParams = param.args[7];
+                            if (outParams == null) return;
+
+                            Object tda = XposedHelpers.getObjectField(outParams, "mPreferredTaskDisplayArea");
+                            if (tda == null) return;
+                            Object dc = null;
+                            try { dc = XposedHelpers.getObjectField(tda, "mDisplayContent"); } catch (Throwable ignored) {}
+                            if (dc != null) {
+                                int dispId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
+                                if (dispId != 0) return;
+                            }
+                            Object dbObj = XposedHelpers.callMethod(tda, "getBounds");
+                            if (!(dbObj instanceof Rect)) return;
+                            Rect db = (Rect) dbObj;
+                            int dw = db.width();
+                            int dh = db.height();
+                            if (dw <= 0 || dh <= 0) return;
+
+                            int safeLeft = 28;
+                            int safeRight = dw - 28;
+                            int safeTop = 140;       // clears 26dp macOS Top Menu Bar + 48dp auto-hide guard so Menu Bar stays visible
+                            int safeBottom = dh - 156;
+                            int maxW = (dh > dw) ? Math.round(dw * 0.90f) : (safeRight - safeLeft);
+                            int maxH = safeBottom - safeTop;
+                            if (maxW <= 200 || maxH <= 200) return;
+
+                            // (a) Fresh app launch in PC Mode: convert stale inherited FULLSCREEN (1) into FREEFORM (5)
+                            //     unless it's Home/Recents, unresizable, game, ZUI forced-fullscreen, or explicit ActivityOptions fullscreen.
+                            int winMode = XposedHelpers.getIntField(outParams, "mWindowingMode");
+                            if (phase >= 1 && task == null && activity != null && (winMode == 1 || winMode == 0)) {
+                                if (shouldDefaultOpenFreeformInPcMode(cl, activity, options)) {
+                                    XposedHelpers.setIntField(outParams, "mWindowingMode", 5 /* WINDOWING_MODE_FREEFORM */);
+                                    winMode = 5;
+                                }
+                            }
+
+                            // (b) If resolving a Freeform task with empty bounds (e.g. converted from stale 0,0-0,0 fullscreen XML),
+                            //     assign clean centered macOS floating window bounds clearing Top Menu Bar and Floating Dock!
+                            Object boundsObj = XposedHelpers.getObjectField(outParams, "mBounds");
+                            if (!(boundsObj instanceof Rect)) return;
+                            Rect r = (Rect) boundsObj;
+
+                            boolean isFreeform = (winMode == 5);
+                            if (!isFreeform && winMode == 0 && task != null) {
+                                try {
+                                    isFreeform = Integer.valueOf(5).equals(XposedHelpers.callMethod(task, "getWindowingMode"));
+                                } catch (Throwable ignored) {}
+                            }
+                            if (isFreeform && phase >= 3 && r.isEmpty()) {
+                                int targetW = (dh > dw) ? Math.round(dw * 0.88f) : Math.round(dw * 0.72f);
+                                int targetH = (dh > dw) ? Math.round(dh * 0.60f) : Math.round(dh * 0.74f);
+                                targetW = Math.min(targetW, maxW);
+                                targetH = Math.min(targetH, maxH);
+                                int left = Math.max(safeLeft, (dw - targetW) / 2);
+                                int top = Math.max(safeTop, safeTop + Math.max(0, (maxH - targetH) / 2));
+                                r.set(left, top, left + targetW, top + targetH);
+                            }
+
+                            // (c) Clamp non-empty freeform bounds into safe workspace
+                            if (r.isEmpty()) return;
+
+                            if (r.width() > maxW) r.right = r.left + maxW;
+                            if (r.height() > maxH) r.bottom = r.top + maxH;
+                            if (r.right > safeRight) r.offset(safeRight - r.right, 0);
+                            if (r.left < safeLeft) r.offset(safeLeft - r.left, 0);
+                            if (r.bottom > safeBottom) r.offset(0, safeBottom - r.bottom);
+                            if (r.top < safeTop) r.offset(0, safeTop - r.top);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked LaunchParamsController.calculate (Freeform default + Portrait/Dock-safe bounds)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " LaunchParamsController hook init err: " + t);
+        }
+    }
+
+    private static boolean shouldDefaultOpenFreeformInPcMode(ClassLoader cl, Object activity, Object options) {
+        try {
+            if (options != null) {
+                int optMode = (Integer) XposedHelpers.callMethod(options, "getLaunchWindowingMode");
+                if (optMode == 1 /* explicit FULLSCREEN */ || optMode == 2 /* PIP */) return false;
+            }
+            String pkg = (String) XposedHelpers.getObjectField(activity, "packageName");
+            if (pkg == null
+                    || "com.zui.desktoplauncher".equals(pkg)
+                    || "com.zui.launcher".equals(pkg)
+                    || "com.android.systemui".equals(pkg)
+                    || "com.legion.macos.menubar".equals(pkg)) {
+                return false;
+            }
+            try {
+                if (Boolean.TRUE.equals(XposedHelpers.callMethod(activity, "isActivityTypeHomeOrRecents"))) return false;
+            } catch (Throwable ignored) {}
+            try {
+                int actType = (Integer) XposedHelpers.callMethod(activity, "getActivityType");
+                if (actType != 0 /* UNDEFINED */ && actType != 1 /* STANDARD */) return false;
+            } catch (Throwable ignored) {}
+            try {
+                if (!Boolean.TRUE.equals(XposedHelpers.callMethod(activity, "isResizeable"))) return false;
+            } catch (Throwable ignored) {}
+
+            // Never force games into Freeform
+            try {
+                Object aiObj = XposedHelpers.getObjectField(activity, "info");
+                if (aiObj instanceof ActivityInfo) {
+                    ApplicationInfo appInfo = ((ActivityInfo) aiObj).applicationInfo;
+                    if (appInfo != null) {
+                        if (appInfo.category == ApplicationInfo.CATEGORY_GAME
+                                || (appInfo.flags & ApplicationInfo.FLAG_IS_GAME) != 0) {
+                            return false;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // Respect ZUI's own forced-fullscreen list (camera, games, system overlays)
+            try {
+                if (sOvDesktopCls != null) {
+                    Object internal = XposedHelpers.callStaticMethod(sOvDesktopCls, "getOVDesktopControllerInternal");
+                    if (internal != null) {
+                        Object forced = XposedHelpers.callMethod(internal, "isForcedFullScreenApp", activity);
+                        if (Boolean.TRUE.equals(forced)) return false;
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // PART B: com.android.systemui — Traffic Lights Left + Floating Finder Dock
+    // =========================================================================
+
+    private void ensurePcModeObserver(Context ctx) {
+        if (ctx == null || sPcObserverRegistered) return;
+        sPcObserverRegistered = true;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            appCtx.getContentResolver().registerContentObserver(
+                    Settings.System.getUriFor("zui_pc_mode"),
+                    false,
+                    new ContentObserver(new Handler(Looper.getMainLooper())) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            if (sWorkNavDock != null) {
+                                sWorkNavDock.post(() -> applyCenterTranslation(sWorkNavDock.getContext(), sWorkNavDock));
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    private static int dp(Context ctx, float v) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, v, ctx.getResources().getDisplayMetrics()));
+    }
+
+    private static String idName(Resources res, int id) {
+        if (id == View.NO_ID || id == 0) return "";
+        try {
+            return res.getResourceEntryName(id);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static boolean isPcMode(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return Settings.System.getInt(ctx.getContentResolver(), "zui_pc_mode", 0) == 1;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void hookWindowDecor(ClassLoader cl) {
+        try {
+            XposedBridge.hookAllMethods(SurfaceControlViewHost.class, "setView", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof View) {
+                        tryProcessDecorRoot((View) param.args[0]);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked SurfaceControlViewHost.setView");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " SCVH.setView hook err: " + t);
+        }
+
+        for (String clsName : new String[]{
+                "com.android.wm.shell.windowdecor.common.viewhost.SurfaceControlViewHostAdapter",
+                "com.android.wm.shell.windowdecor.common.viewhost.DefaultWindowDecorViewHost",
+                "com.android.wm.shell.windowdecor.common.viewhost.ReusableWindowDecorViewHost"
+        }) {
+            try {
+                Class<?> c = XposedHelpers.findClassIfExists(clsName, cl);
+                if (c != null) {
+                    XposedBridge.hookAllMethods(c, "updateView", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null) {
+                                for (Object a : param.args) {
+                                    if (a instanceof View) {
+                                        tryProcessDecorRoot((View) a);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // Keep macOS Traffic Lights [Close, Minimize, Maximize/Restore] ALWAYS visible on maximized/fullscreen
+        // standard desktop apps in PC Mode (with clean top caption inset so app toolbar is never overlapped),
+        // while still auto-hiding for true immersive video players and games.
+        sOvcPcModeUtilsCls = XposedHelpers.findClassIfExists("com.android.wm.shell.ov.utils.OvcPcModeUtils", cl);
+        Class<?> wdCls = XposedHelpers.findClassIfExists("com.android.wm.shell.windowdecor.WindowDecoration", cl);
+        if (wdCls != null) {
+            try {
+                XposedBridge.hookAllMethods(wdCls, "setCaptionVisibility", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < 2) return;
+                            if (param.args[0] instanceof View) {
+                                tryProcessDecorRoot((View) param.args[0]);
+                            }
+                            if (Boolean.FALSE.equals(param.args[1]) && shouldKeepFullscreenCaptionVisible(param.thisObject, null)) {
+                                param.args[1] = Boolean.TRUE;
+                                XposedHelpers.setBooleanField(param.thisObject, "mIsCaptionVisible", true);
+                                XposedHelpers.setBooleanField(param.thisObject, "mShowCaptionInVisionForPcMode", true);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " setCaptionVisibility hook err: " + t);
+            }
+
+            try {
+                // Only hook concrete (non-abstract) relayout overloads on WindowDecoration
+                for (Method m : wdCls.getDeclaredMethods()) {
+                    if ("relayout".equals(m.getName()) && !Modifier.isAbstract(m.getModifiers())) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    if (param.args == null) return;
+                                    for (Object a : param.args) {
+                                        if (a != null && "RelayoutParams".equals(a.getClass().getSimpleName())) {
+                                            if (shouldKeepFullscreenCaptionVisible(param.thisObject, a)) {
+                                                XposedHelpers.setBooleanField(a, "mIsCaptionVisible", true);
+                                                XposedHelpers.setBooleanField(a, "mIsInsetSource", true);
+                                                XposedHelpers.setBooleanField(a, "mShouldSetAppBounds", true);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        });
+                    }
+                }
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " relayout concrete hook err: " + t);
+            }
+
+            try {
+                XposedBridge.hookAllMethods(wdCls, "updateCaptionInsets", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                            Object relayoutParams = param.args[0];
+                            if (shouldKeepFullscreenCaptionVisible(param.thisObject, relayoutParams)) {
+                                XposedHelpers.setBooleanField(param.thisObject, "mIsCaptionVisible", true);
+                                XposedHelpers.setBooleanField(param.thisObject, "mShowCaptionInVisionForPcMode", true);
+                                XposedHelpers.setBooleanField(relayoutParams, "mIsInsetSource", true);
+                                XposedHelpers.setBooleanField(relayoutParams, "mShouldSetAppBounds", true);
+                                try {
+                                    int flags = XposedHelpers.getIntField(relayoutParams, "mInsetSourceFlags");
+                                    XposedHelpers.setIntField(relayoutParams, "mInsetSourceFlags", flags | 0x14);
+                                } catch (Throwable ignored) {}
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked WindowDecoration.{setCaptionVisibility,relayout,updateCaptionInsets} (Always-visible macOS Traffic Lights)");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " updateCaptionInsets hook err: " + t);
+            }
+        }
+    }
+
+    private boolean shouldKeepFullscreenCaptionVisible(Object windowDecoration, Object relayoutParams) {
+        try {
+            if (sOvcPcModeUtilsCls == null) return false;
+            if (!Boolean.TRUE.equals(XposedHelpers.callStaticMethod(sOvcPcModeUtilsCls, "isUnderPcMode"))) return false;
+
+            Object taskInfo = null;
+            if (relayoutParams != null) {
+                try { taskInfo = XposedHelpers.getObjectField(relayoutParams, "mRunningTaskInfo"); } catch (Throwable ignored) {}
+            }
+            if (taskInfo == null && windowDecoration != null) {
+                taskInfo = XposedHelpers.getObjectField(windowDecoration, "mTaskInfo");
+            }
+            if (taskInfo == null) return false;
+
+            int dispId = XposedHelpers.getIntField(taskInfo, "displayId");
+            if (dispId != 0) return false;
+
+            int winMode = (Integer) XposedHelpers.callMethod(taskInfo, "getWindowingMode");
+            if (winMode != 1 /* WINDOWING_MODE_FULLSCREEN */) return false;
+
+            int topActType = XposedHelpers.getIntField(taskInfo, "topActivityType");
+            if (topActType != 1 /* ACTIVITY_TYPE_STANDARD */) return false;
+
+            Object topActObj = XposedHelpers.getObjectField(taskInfo, "topActivity");
+            if (!(topActObj instanceof ComponentName)) return false;
+            String pkg = ((ComponentName) topActObj).getPackageName();
+            if (pkg == null
+                    || "com.zui.desktoplauncher".equals(pkg)
+                    || "com.zui.launcher".equals(pkg)
+                    || "com.android.systemui".equals(pkg)) {
+                return false;
+            }
+
+            // Respect true immersive fullscreen (YouTube video / games hiding statusBars bit 0x1)
+            try {
+                int reqVis = XposedHelpers.getIntField(taskInfo, "requestedVisibleTypes");
+                if ((reqVis & 1 /* WindowInsets.Type.statusBars() */) == 0) return false;
+            } catch (Throwable ignored) {}
+
+            // Respect game category so fullscreen games stay unobstructed
+            Context ctx = sSysUiContext;
+            if (ctx == null && windowDecoration != null) {
+                try { ctx = (Context) XposedHelpers.getObjectField(windowDecoration, "mContext"); } catch (Throwable ignored) {}
+            }
+            if (ctx != null) {
+                try {
+                    ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(pkg, 0);
+                    if (ai != null && (ai.category == ApplicationInfo.CATEGORY_GAME
+                            || (ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0)) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            // Respect ZUI's shouldHasDecorCaptionViewFromWMShell(taskId)
+            try {
+                Object utilsInst = XposedHelpers.callStaticMethod(sOvcPcModeUtilsCls, "getInstance");
+                if (utilsInst != null) {
+                    Object ovMgr = XposedHelpers.getObjectField(utilsInst, "mOVDesktopManager");
+                    if (ovMgr != null) {
+                        int taskId = XposedHelpers.getIntField(taskInfo, "taskId");
+                        Object shouldHas = XposedHelpers.callMethod(ovMgr, "shouldHasDecorCaptionViewFromWMShell", taskId);
+                        if (Boolean.FALSE.equals(shouldHas)) return false;
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void tryProcessDecorRoot(View root) {
+        if (root == null) return;
+        Context ctx = root.getContext();
+        if (ctx != null && sSysUiContext == null) sSysUiContext = ctx.getApplicationContext();
+        LinearLayout cap = findCaptionLinearLayout(root);
+        if (cap != null) {
+            applyMacWindowLayout(cap);
+        }
+    }
+
+    private LinearLayout findCaptionLinearLayout(View v) {
+        if (v instanceof LinearLayout) {
+            String nm = idName(v.getResources(), v.getId());
+            if ("desktop_mode_caption".equals(nm) || v.getClass().getSimpleName().contains("WindowDecorLinearLayout")) {
+                return (LinearLayout) v;
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                LinearLayout found = findCaptionLinearLayout(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private void applyMacWindowLayout(LinearLayout caption) {
+        if (caption == null) return;
+        if (Boolean.TRUE.equals(caption.getTag(TAG_WINDOW_DONE))) return;
+
+        Context ctx = caption.getContext();
+        Resources res = ctx.getResources();
+        View vOpenMenu = null;
+        View vHandle = null;
+        View vMin = null;
+        View vMax = null;
+        View vClose = null;
+        List<View> others = new ArrayList<>();
+
+        int n = caption.getChildCount();
+        if (n < 3) return;
+
+        for (int i = 0; i < n; i++) {
+            View child = caption.getChildAt(i);
+            String name = idName(res, child.getId());
+            String cname = child.getClass().getSimpleName();
+            if ("close_window_pcmode".equals(name) || "close_window".equals(name) || name.contains("close")) {
+                vClose = child;
+            } else if ("mini_window_pcmode".equals(name) || "minimize_window".equals(name) || name.contains("mini")) {
+                vMin = child;
+            } else if ("maximize_window_pcmode".equals(name) || "maximize_window_button".equals(name) || "maximize_window".equals(name) || name.contains("max") || cname.contains("MaximizeButton")) {
+                vMax = child;
+            } else if ("open_menu_button_pcmode".equals(name) || "open_menu_button".equals(name) || name.contains("open_menu")) {
+                vOpenMenu = child;
+            } else if ("caption_handle".equals(name)) {
+                vHandle = child;
+            } else {
+                others.add(child);
+            }
+        }
+
+        if (vClose == null || vMin == null || vMax == null) return;
+
+        caption.setTag(TAG_WINDOW_DONE, Boolean.TRUE);
+        caption.setGravity(Gravity.CENTER_VERTICAL);
+        caption.removeAllViews();
+
+        // 1. Traffic Lights LEFT: Red (Close), Yellow (Minimize), Green (Maximize)
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(ctx, 26), dp(ctx, 26));
+        closeLp.gravity = Gravity.CENTER_VERTICAL;
+        closeLp.setMarginStart(dp(ctx, 10));
+        closeLp.setMarginEnd(dp(ctx, 1));
+        caption.addView(vClose, closeLp);
+
+        LinearLayout.LayoutParams minLp = new LinearLayout.LayoutParams(dp(ctx, 26), dp(ctx, 26));
+        minLp.gravity = Gravity.CENTER_VERTICAL;
+        minLp.setMarginStart(dp(ctx, 1));
+        minLp.setMarginEnd(dp(ctx, 1));
+        caption.addView(vMin, minLp);
+
+        LinearLayout.LayoutParams maxLp = new LinearLayout.LayoutParams(dp(ctx, 26), dp(ctx, 26));
+        maxLp.gravity = Gravity.CENTER_VERTICAL;
+        maxLp.setMarginStart(dp(ctx, 1));
+        maxLp.setMarginEnd(dp(ctx, 4));
+        caption.addView(vMax, maxLp);
+
+        // 2. Left flexible spacer
+        caption.addView(new View(ctx), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        // 3. Optically centered App Icon + Title
+        if (vOpenMenu != null) {
+            vOpenMenu.setPadding(dp(ctx, 4), 0, dp(ctx, 4), 0);
+            if (vOpenMenu instanceof ViewGroup) {
+                ViewGroup om = (ViewGroup) vOpenMenu;
+                for (int i = 0; i < om.getChildCount(); i++) {
+                    View ch = om.getChildAt(i);
+                    if (ch instanceof TextView) {
+                        TextView tv = (TextView) ch;
+                        tv.setSingleLine(true);
+                        tv.setEllipsize(TextUtils.TruncateAt.END);
+                    }
+                }
+            }
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            titleLp.gravity = Gravity.CENTER_VERTICAL;
+            caption.addView(vOpenMenu, titleLp);
+        }
+
+        // 4. Right flexible spacer
+        if (vHandle != null) {
+            caption.addView(vHandle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        } else {
+            caption.addView(new View(ctx), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        }
+
+        // 5. Dynamic optical counterweight (adapts cleanly when resizing or rotating to Portrait)
+        final View counterWeight = new View(ctx);
+        int initW = (caption.getWidth() > 0 && caption.getWidth() < dp(ctx, 420)) ? dp(ctx, 32) : dp(ctx, 88);
+        caption.addView(counterWeight, new LinearLayout.LayoutParams(initW, 1));
+        caption.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            int cw = r - l;
+            if (cw <= 0) return;
+            int target = (cw < dp(ctx, 420)) ? dp(ctx, 32) : dp(ctx, 88);
+            ViewGroup.LayoutParams clp = counterWeight.getLayoutParams();
+            if (clp != null && clp.width != target) {
+                clp.width = target;
+                counterWeight.setLayoutParams(clp);
+            }
+        });
+
+        for (View o : others) {
+            caption.addView(o);
+        }
+        caption.requestLayout();
+    }
+
+    private void hookBarBackground(ClassLoader cl) {
+        String[] candidates = new String[] {
+            "com.android.systemui.shared.statusbar.phone.BarTransitions$BarBackgroundDrawable",
+            "com.android.systemui.statusbar.phone.BarTransitions$BarBackgroundDrawable",
+            "com.android.systemui.navigationbar.views.NavigationBarTransitions",
+            "com.android.systemui.navigationbar.NavigationBarTransitions"
+        };
+        for (String cname : candidates) {
+            try {
+                Class<?> bgCls = XposedHelpers.findClassIfExists(cname, cl);
+                if (bgCls != null) {
+                    if (cname.contains("BarBackgroundDrawable")) {
+                        XposedBridge.hookAllMethods(bgCls, "draw", new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (isPcMode(sSysUiContext)) param.setResult(null);
+                            }
+                        });
+                    } else {
+                        for (Class<?> inner : bgCls.getDeclaredClasses()) {
+                            try {
+                                XposedBridge.hookAllMethods(inner, "draw", new XC_MethodHook() {
+                                    @Override
+                                    protected void beforeHookedMethod(MethodHookParam param) {
+                                        if (isPcMode(sSysUiContext)) param.setResult(null);
+                                    }
+                                });
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            XposedBridge.hookAllMethods(View.class, "setBackgroundDrawable", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object self = param.thisObject;
+                    if (self != null && "NavigationBarView".equals(self.getClass().getSimpleName())) {
+                        if (isPcMode(((View) self).getContext())) param.args[0] = null;
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(View.class, "setBackgroundColor", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object self = param.thisObject;
+                    if (self != null && "NavigationBarView".equals(self.getClass().getSimpleName())) {
+                        if (isPcMode(((View) self).getContext())) param.args[0] = Color.TRANSPARENT;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookPcDock(ClassLoader cl) {
+        try {
+            Class<?> workNavCls = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavLayout", cl);
+            Class<?> navInflCls = XposedHelpers.findClassIfExists("com.android.systemui.navigationbar.views.NavigationBarInflaterView", cl);
+
+            if (workNavCls != null) {
+                XposedBridge.hookAllMethods(workNavCls, "onLayout", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        View v = (View) param.thisObject;
+                        if (sSysUiContext == null) sSysUiContext = v.getContext().getApplicationContext();
+                        if (isPcMode(v.getContext())) {
+                            v.post(() -> {
+                                try { stylePcDockTree(v); } catch (Throwable ignored) {}
+                            });
+                        }
+                    }
+                });
+            }
+
+            if (navInflCls != null) {
+                XposedBridge.hookAllMethods(navInflCls, "inflateLayout", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        View v = (View) param.thisObject;
+                        if (sSysUiContext == null) sSysUiContext = v.getContext().getApplicationContext();
+                        v.postDelayed(() -> {
+                            try {
+                                if (isPcMode(v.getContext())) stylePcDockTree(v);
+                            } catch (Throwable ignored) {}
+                        }, 250);
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": Hooked WorkNavLayout & NavigationBarInflaterView (macOS Finder Dock v2.0)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " hookPcDock err: " + t);
+        }
+    }
+
+    private void stylePcDockTree(View anchor) {
+        Context ctx = anchor.getContext();
+        if (!isPcMode(ctx)) return;
+
+        View root = anchor;
+        while (root.getParent() instanceof View) {
+            View p = (View) root.getParent();
+            root = p;
+            if (p.getClass().getSimpleName().equals("NavigationBarView")) break;
+        }
+
+        Resources res = ctx.getResources();
+        View topRoot = root.getRootView() != null ? root.getRootView() : root;
+        root.setBackground(null);
+        topRoot.setBackground(null);
+        if (root instanceof ViewGroup) {
+            ((ViewGroup) root).setClipChildren(false);
+            ((ViewGroup) root).setClipToPadding(false);
+        }
+        if (topRoot instanceof ViewGroup) {
+            ((ViewGroup) topRoot).setClipChildren(false);
+            ((ViewGroup) topRoot).setClipToPadding(false);
+        }
+        if (root.getParent() instanceof View) {
+            View rp = (View) root.getParent();
+            rp.setBackground(null);
+            if (rp instanceof ViewGroup) {
+                ((ViewGroup) rp).setClipChildren(false);
+                ((ViewGroup) rp).setClipToPadding(false);
+            }
+        }
+
+        View navInfl = findByIdName(root, res, "navigation_inflater");
+        if (navInfl != null) {
+            navInfl.setVisibility(View.VISIBLE);
+            navInfl.setBackground(null);
+        }
+
+        View endsGroup = findByIdName(root, res, "ends_group");
+        if (endsGroup instanceof ViewGroup) {
+            endsGroup.setBackground(null);
+            ViewGroup eg = (ViewGroup) endsGroup;
+            for (int i = 0; i < eg.getChildCount(); i++) {
+                View child = eg.getChildAt(i);
+                String nm = idName(res, child.getId());
+                if (!"tasks".equals(nm)) {
+                    child.setAlpha(0f);
+                    child.setVisibility(View.GONE);
+                    child.setClickable(false);
+                    child.setFocusable(false);
+                } else {
+                    child.setVisibility(View.VISIBLE);
+                    ViewGroup.LayoutParams tlp = child.getLayoutParams();
+                    if (tlp instanceof LinearLayout.LayoutParams) {
+                        LinearLayout.LayoutParams ltlp = (LinearLayout.LayoutParams) tlp;
+                        if (ltlp.width != 0 || ltlp.weight != 1f) {
+                            ltlp.width = 0;
+                            ltlp.weight = 1f;
+                            child.setLayoutParams(ltlp);
+                        }
+                    }
+                }
+            }
+        }
+
+        View hoverFm = findByIdName(root, res, "hover_fm");
+        if (hoverFm != null) {
+            hoverFm.setBackground(null);
+            if (hoverFm instanceof ViewGroup) {
+                ((ViewGroup) hoverFm).setClipChildren(false);
+                ((ViewGroup) hoverFm).setClipToPadding(false);
+            }
+        }
+
+        View workNav = findByClass(root, "WorkNavLayout");
+        clearBackgroundsOutsideDock(topRoot, workNav, res);
+        if (workNav != null) {
+            sWorkNavDock = workNav;
+            ensurePcModeObserver(ctx);
+            applyFloatingGlassDock(ctx, workNav);
+            centerDockOnScreen(ctx, workNav, topRoot);
+        }
+    }
+
+    private void centerDockOnScreen(Context ctx, View dock, View topRoot) {
+        if (dock == null) return;
+        if (!Boolean.TRUE.equals(dock.getTag(TAG_CENTER_LISTENER))) {
+            dock.setTag(TAG_CENTER_LISTENER, Boolean.TRUE);
+            dock.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> applyCenterTranslation(ctx, v));
+        }
+        if (topRoot != null && !Boolean.TRUE.equals(topRoot.getTag(TAG_ROOT_CENTER_LISTENER))) {
+            topRoot.setTag(TAG_ROOT_CENTER_LISTENER, Boolean.TRUE);
+            topRoot.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+                if ((r - l) != (or2 - ol) && sWorkNavDock != null) {
+                    sWorkNavDock.post(() -> applyCenterTranslation(ctx, sWorkNavDock));
+                    sWorkNavDock.postDelayed(() -> applyCenterTranslation(ctx, sWorkNavDock), 150);
+                }
+            });
+        }
+        dock.post(() -> applyCenterTranslation(ctx, dock));
+        dock.postDelayed(() -> applyCenterTranslation(ctx, dock), 120);
+    }
+
+    private void applyCenterTranslation(Context ctx, View dock) {
+        try {
+            if (!isPcMode(ctx)) {
+                if (dock.getTranslationX() != 0f) dock.setTranslationX(0f);
+                return;
+            }
+            View root = dock.getRootView();
+            int screenW = (root != null && root.getWidth() > 0)
+                    ? root.getWidth()
+                    : ctx.getResources().getDisplayMetrics().widthPixels;
+            int dockW = dock.getWidth();
+            if (screenW <= 0 || dockW <= 0) return;
+
+            if (dockW >= screenW - dp(ctx, 8)) {
+                // Prevent stale Landscape translationX from pushing Dock off-screen in narrow Portrait
+                if (dock.getTranslationX() != 0f) dock.setTranslationX(0f);
+                return;
+            }
+            int[] loc = new int[2];
+            dock.getLocationOnScreen(loc);
+            float baseScreenLeft = loc[0] - dock.getTranslationX();
+            float targetScreenLeft = (screenW - dockW) / 2f;
+            float tx = targetScreenLeft - baseScreenLeft;
+            if (Math.abs(dock.getTranslationX() - tx) > 0.5f) {
+                dock.setTranslationX(tx);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void clearBackgroundsOutsideDock(View v, View dock, Resources res) {
+        if (v == null || v == dock) return;
+        if (v.getBackground() != null) v.setBackground(null);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                clearBackgroundsOutsideDock(vg.getChildAt(i), dock, res);
+            }
+        }
+    }
+
+    private View findByIdName(View v, Resources res, String target) {
+        if (target.equals(idName(res, v.getId()))) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View f = findByIdName(vg.getChildAt(i), res, target);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    private View findByClass(View v, String simpleName) {
+        if (v.getClass().getSimpleName().contains(simpleName)) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View f = findByClass(vg.getChildAt(i), simpleName);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    private void launchFinder(Context ctx) {
+        try {
+            Intent i = ctx.getPackageManager().getLaunchIntentForPackage(PKG_MATERIAL_FILES);
+            if (i == null) i = ctx.getPackageManager().getLaunchIntentForPackage(PKG_GOOGLE_FILES);
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void applyFloatingGlassDock(Context ctx, View dock) {
+        GradientDrawable pill = new GradientDrawable();
+        pill.setColor(Color.parseColor("#BF1B1B22"));
+        pill.setCornerRadius(dp(ctx, 20));
+        pill.setStroke(dp(ctx, 1), Color.parseColor("#44FFFFFF"));
+        dock.setBackground(pill);
+        dock.setElevation(dp(ctx, 14));
+        dock.setPadding(dp(ctx, 12), dp(ctx, 3), dp(ctx, 12), dp(ctx, 3));
+
+        if (dock instanceof LinearLayout) {
+            LinearLayout dg = (LinearLayout) dock;
+            boolean hasMacItems = false;
+            for (int i = 0; i < dg.getChildCount(); i++) {
+                View ch = dg.getChildAt(i);
+                if (Boolean.TRUE.equals(ch.getTag(TAG_MACOS_DOCK_ITEM))) {
+                    hasMacItems = true;
+                    continue;
+                }
+                if (ch instanceof FrameLayout) {
+                    FrameLayout fl = (FrameLayout) ch;
+                    for (int j = 0; j < fl.getChildCount(); j++) {
+                        View inner = fl.getChildAt(j);
+                        if (inner.getClass().getSimpleName().contains("RecyclerView")) {
+                            ViewGroup.LayoutParams ilp = inner.getLayoutParams();
+                            if (ilp != null && ilp.width != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                                ilp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                                ilp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                                inner.setLayoutParams(ilp);
+                            }
+                        }
+                    }
+                } else if (ch.getClass().getSimpleName().contains("RecyclerView")) {
+                    if (ch instanceof ViewGroup && ((ViewGroup) ch).getChildCount() == 0) {
+                        ch.setVisibility(View.GONE);
+                        if (i + 1 < dg.getChildCount()) {
+                            View nxt = dg.getChildAt(i + 1);
+                            if (nxt.getClass() == View.class && !Boolean.TRUE.equals(nxt.getTag(TAG_MACOS_DOCK_ITEM))) {
+                                nxt.setVisibility(View.GONE);
+                            }
+                        }
+                    } else {
+                        ch.setVisibility(View.VISIBLE);
+                    }
+                }
+            }
+            if (!hasMacItems) {
+                // Index 0: macOS Finder Icon (uniform 36dp matching work_navbar_item_icon_width_height)
+                FinderDockIcon finderBtn = new FinderDockIcon(ctx);
+                finderBtn.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
+                LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36));
+                fLp.gravity = Gravity.CENTER_VERTICAL;
+                fLp.setMarginEnd(dp(ctx, 8));
+                finderBtn.setOnClickListener(v -> launchFinder(ctx));
+                dg.addView(finderBtn, 0, fLp);
+
+                // Index 1: macOS Launchpad Icon (uniform 36dp)
+                LaunchpadDockIcon lpBtn = new LaunchpadDockIcon(ctx);
+                lpBtn.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
+                LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36));
+                btnLp.gravity = Gravity.CENTER_VERTICAL;
+                btnLp.setMarginEnd(dp(ctx, 8));
+                lpBtn.setOnClickListener(v -> {
+                    try {
+                        Intent intent = new Intent();
+                        intent.setComponent(new ComponentName(
+                                "com.zui.desktoplauncher",
+                                "com.zui.desktoplauncher.workmode.pcallapps.PcAllAppsActivity"));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(intent);
+                    } catch (Throwable ignored) {}
+                });
+                dg.addView(lpBtn, 1, btnLp);
+
+                // Index 2: Translucent macOS Dock glass divider
+                View div = new View(ctx);
+                div.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
+                div.setBackgroundColor(Color.parseColor("#45FFFFFF"));
+                LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, 26));
+                divLp.gravity = Gravity.CENTER_VERTICAL;
+                divLp.setMarginEnd(dp(ctx, 8));
+                dg.addView(div, 2, divLp);
+            }
+        }
+
+        // Tighten WorkNavLayout itself to WRAP_CONTENT so the floating glass pill hugs its icons!
+        ViewGroup.LayoutParams lp = dock.getLayoutParams();
+        if (lp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+            if (flp.width != ViewGroup.LayoutParams.WRAP_CONTENT || flp.bottomMargin != dp(ctx, 6)) {
+                flp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                flp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
+                flp.bottomMargin = dp(ctx, 6);
+                flp.topMargin = dp(ctx, 4);
+                dock.setLayoutParams(flp);
+            }
+        } else if (lp instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
+            if (llp.width != ViewGroup.LayoutParams.WRAP_CONTENT || llp.bottomMargin != dp(ctx, 6)) {
+                llp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                llp.weight = 0f;
+                llp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
+                llp.bottomMargin = dp(ctx, 6);
+                llp.topMargin = dp(ctx, 4);
+                dock.setLayoutParams(llp);
+            }
+            if (dock.getParent() instanceof LinearLayout) {
+                ((LinearLayout) dock.getParent()).setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+            }
+        }
+    }
+
+    // =========================================================================
+    // PART C: me.zhanghai.android.files — Nautilus / macOS Finder Desktop UI
+    // =========================================================================
+
+    private static final int TAG_MF_GRID_POLISHED = 0x5A4D0021;
+    private static final int TAG_MF_LIST_POLISHED = 0x5A4D0022;
+    private static final int TAG_MF_NAV_POLISHED = 0x5A4D0023;
+    private static final int TAG_MF_HEADER_CONTROLS = 0x5A4D0024;
+    private static final int TAG_MF_NAUTILUS_STYLED = 0x5A4D0025;
+    private static volatile int sLastMfSpanArg = 1;
+    private static volatile boolean sPersistentSidebarOpenedOnce = false;
+    private static volatile NautilusActionButton sViewToggleBtn = null;
+    private static volatile Context sMfAppContext = null;
+
+    private static boolean isDarkTheme(Context ctx) {
+        if (ctx == null) return true;
+        int ui = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return ui == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private static boolean shouldEnablePersistentSidebar(Configuration cfg) {
+        if (cfg == null) return false;
+        return cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenWidthDp >= 480;
+    }
+
+    private static Drawable makePillBg(Context ctx, int fillColor, int strokeColor, float radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.RECTANGLE);
+        gd.setCornerRadius(dp(ctx, radiusDp));
+        gd.setColor(fillColor);
+        if (strokeColor != 0) {
+            gd.setStroke(Math.max(1, dp(ctx, 0.8f)), strokeColor);
+        }
+        return gd;
+    }
+
+    private static Drawable makeSelectablePillBg(Context ctx, int selectedColor, int pressedColor, float radiusDp) {
+        StateListDrawable sld = new StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_checked}, makePillBg(ctx, selectedColor, 0, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_activated}, makePillBg(ctx, selectedColor, 0, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_selected}, makePillBg(ctx, selectedColor, 0, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_pressed}, makePillBg(ctx, pressedColor, 0, radiusDp));
+        sld.addState(new int[]{android.R.attr.state_hovered}, makePillBg(ctx, pressedColor, 0, radiusDp));
+        sld.addState(new int[]{}, makePillBg(ctx, Color.TRANSPARENT, 0, radiusDp));
+        return sld;
+    }
+
+    private static Drawable makeSidebarSurfaceBg(Context ctx, boolean dark) {
+        int bg = dark ? Color.parseColor("#FF23252A") : Color.parseColor("#FFF1F2F5");
+        int border = dark ? Color.parseColor("#22FFFFFF") : Color.parseColor("#18000000");
+        GradientDrawable borderLayer = new GradientDrawable();
+        borderLayer.setColor(border);
+        GradientDrawable fillLayer = new GradientDrawable();
+        fillLayer.setColor(bg);
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{borderLayer, fillLayer});
+        ld.setLayerInset(1, 0, 0, Math.max(1, dp(ctx, 1)), 0);
+        return ld;
+    }
+
+    private static Drawable makeHeaderSurfaceBg(Context ctx, boolean dark) {
+        int bg = dark ? Color.parseColor("#FF202227") : Color.parseColor("#FFF6F7F9");
+        int border = dark ? Color.parseColor("#1EFFFFFF") : Color.parseColor("#16000000");
+        GradientDrawable borderLayer = new GradientDrawable();
+        borderLayer.setColor(border);
+        GradientDrawable fillLayer = new GradientDrawable();
+        fillLayer.setColor(bg);
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{borderLayer, fillLayer});
+        ld.setLayerInset(1, 0, 0, 0, Math.max(1, dp(ctx, 1)));
+        return ld;
+    }
+
+    private void applyNautilusChrome(ClassLoader cl, Object frag) {
+        try {
+            Object binding = XposedHelpers.getObjectField(frag, "m3");
+            if (binding == null) return;
+
+            View appBar = (View) XposedHelpers.getObjectField(binding, "d");
+            View toolbar = (View) XposedHelpers.getObjectField(binding, "e");
+            View breadcrumb = (View) XposedHelpers.getObjectField(binding, "g");
+            View persistBar = (View) XposedHelpers.getObjectField(binding, "c");
+            View scrollFrame = (View) XposedHelpers.getObjectField(binding, "h");
+            View swipeRefresh = (View) XposedHelpers.getObjectField(binding, "l");
+            View recycler = (View) XposedHelpers.getObjectField(binding, "m");
+            View speedDial = (View) XposedHelpers.getObjectField(binding, "q");
+            View persistDrawer = (View) XposedHelpers.getObjectField(binding, "b");
+            View stdDrawer = (View) XposedHelpers.getObjectField(binding, "a");
+
+            Context ctx = (toolbar != null) ? toolbar.getContext() : (appBar != null ? appBar.getContext() : null);
+            if (ctx == null) return;
+            sMfAppContext = ctx.getApplicationContext();
+            if (!isPcMode(ctx)) return; // Tablet Mode stays 100% stock touch-friendly Material Files
+            boolean dark = isDarkTheme(ctx);
+            int canvasBg = dark ? Color.parseColor("#FF1B1D20") : Color.parseColor("#FFFFFFFF");
+            int pillBg = dark ? Color.parseColor("#16FFFFFF") : Color.parseColor("#0D000000");
+            int pillStroke = dark ? Color.parseColor("#18FFFFFF") : Color.parseColor("#14000000");
+
+            // 1. Canvas neutral Sequoia / Libadwaita surfaces
+            if (persistBar != null) persistBar.setBackgroundColor(canvasBg);
+            if (scrollFrame != null) scrollFrame.setBackgroundColor(canvasBg);
+            if (swipeRefresh != null) swipeRefresh.setBackgroundColor(canvasBg);
+            if (recycler != null) {
+                recycler.setBackgroundColor(canvasBg);
+                recycler.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 16));
+            }
+
+            // 2. Flat Nautilus Headerbar + hairline bottom divider
+            if (appBar != null) {
+                appBar.setBackground(makeHeaderSurfaceBg(ctx, dark));
+                appBar.setElevation(0f);
+                appBar.setStateListAnimator(null);
+            }
+            if (toolbar instanceof ViewGroup) {
+                ViewGroup tb = (ViewGroup) toolbar;
+                tb.setBackgroundColor(Color.TRANSPARENT);
+                ViewGroup.LayoutParams tlp = tb.getLayoutParams();
+                if (tlp != null) {
+                    tlp.height = dp(ctx, 44);
+                    tb.setLayoutParams(tlp);
+                }
+                tb.setMinimumHeight(dp(ctx, 44));
+                tb.setPadding(dp(ctx, 6), 0, dp(ctx, 6), 0);
+
+                // Inject Nautilus desktop action pills [ < (Up) | + (New) | Grid/List ] into Toolbar once
+                if (tb.findViewWithTag(TAG_MF_HEADER_CONTROLS) == null) {
+                    LinearLayout bar = new LinearLayout(ctx);
+                    bar.setTag(TAG_MF_HEADER_CONTROLS);
+                    bar.setOrientation(LinearLayout.HORIZONTAL);
+                    bar.setGravity(Gravity.CENTER_VERTICAL);
+
+                    int btnSize = dp(ctx, 30);
+                    int gap = dp(ctx, 5);
+
+                    // Up / Parent directory button (<)
+                    NautilusActionButton upBtn = new NautilusActionButton(ctx, NautilusActionButton.TYPE_UP, dark);
+                    upBtn.setContentDescription("Ke folder induk");
+                    upBtn.setOnClickListener(v -> {
+                        try {
+                            XposedHelpers.callMethod(frag, "f0");
+                            Object vm = XposedHelpers.callMethod(frag, "l0");
+                            if (vm != null) XposedHelpers.callMethod(vm, "i");
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " Nautilus Up click err: " + t);
+                        }
+                    });
+                    LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(btnSize, btnSize);
+                    uLp.setMarginEnd(gap);
+                    bar.addView(upBtn, uLp);
+
+                    // New Folder / File button (+) replacing mobile floating FAB
+                    NautilusActionButton newBtn = new NautilusActionButton(ctx, NautilusActionButton.TYPE_NEW, dark);
+                    newBtn.setContentDescription("Buat Folder atau Berkas Baru");
+                    newBtn.setOnClickListener(v -> {
+                        try {
+                            PopupMenu pm = new PopupMenu(ctx, v);
+                            pm.getMenu().add(0, 1, 0, "Folder Baru");
+                            pm.getMenu().add(0, 2, 1, "Berkas Baru");
+                            pm.setOnMenuItemClickListener((MenuItem item) -> {
+                                try {
+                                    Class<?> us1Cls = XposedHelpers.findClass("us1", cl);
+                                    if (item.getItemId() == 1) {
+                                        Object dlg = XposedHelpers.newInstance(XposedHelpers.findClass("ad0", cl));
+                                        XposedHelpers.callStaticMethod(us1Cls, "N", dlg, frag);
+                                    } else if (item.getItemId() == 2) {
+                                        Object dlg = XposedHelpers.newInstance(XposedHelpers.findClass("cd0", cl));
+                                        XposedHelpers.callStaticMethod(us1Cls, "N", dlg, frag);
+                                    }
+                                    return true;
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + " Nautilus New dialog err: " + t);
+                                    return false;
+                                }
+                            });
+                            pm.show();
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " Nautilus New menu err: " + t);
+                        }
+                    });
+                    LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(btnSize, btnSize);
+                    nLp.setMarginEnd(gap);
+                    bar.addView(newBtn, nLp);
+
+                    // 1-Tap Grid <-> List view switcher
+                    int initIcon = (sLastMfSpanArg <= 1) ? NautilusActionButton.TYPE_VIEW_GRID : NautilusActionButton.TYPE_VIEW_LIST;
+                    NautilusActionButton viewBtn = new NautilusActionButton(ctx, initIcon, dark);
+                    viewBtn.setContentDescription("Ganti Tampilan Grid / Daftar");
+                    sViewToggleBtn = viewBtn;
+                    viewBtn.setOnClickListener(v -> {
+                        try {
+                            Object vm = XposedHelpers.callMethod(frag, "l0");
+                            Class<?> nc1Cls = XposedHelpers.findClass("nc1", cl);
+                            if (vm != null && nc1Cls != null) {
+                                boolean currentlyList = (sLastMfSpanArg <= 1);
+                                Object target = XposedHelpers.getStaticObjectField(nc1Cls, currentlyList ? "d" : "c");
+                                XposedHelpers.callMethod(vm, "n", target);
+                                viewBtn.setIconType(currentlyList ? NautilusActionButton.TYPE_VIEW_LIST : NautilusActionButton.TYPE_VIEW_GRID);
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " Nautilus View toggle err: " + t);
+                        }
+                    });
+                    LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(btnSize, btnSize);
+                    vLp.setMarginEnd(dp(ctx, 2));
+                    bar.addView(viewBtn, vLp);
+
+                    // Place cleanly at right side of toolbar title area using reflection-free LayoutParams compatible with Toolbar
+                    try {
+                        Class<?> tbLpCls = XposedHelpers.findClassIfExists("androidx.appcompat.widget.Toolbar$LayoutParams", cl);
+                        ViewGroup.LayoutParams lp;
+                        if (tbLpCls != null) {
+                            lp = (ViewGroup.LayoutParams) tbLpCls.getConstructor(int.class, int.class, int.class)
+                                    .newInstance(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                                            Gravity.END | Gravity.CENTER_VERTICAL);
+                        } else {
+                            lp = new ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        }
+                        tb.addView(bar, lp);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " Nautilus bar addView err: " + t);
+                    }
+                }
+            }
+
+            // 3. Nautilus GTK4 Pathbar Pill container on BreadcrumbLayout
+            if (breadcrumb instanceof ViewGroup) {
+                breadcrumb.setBackgroundColor(Color.TRANSPARENT);
+                breadcrumb.setPadding(dp(ctx, 10), dp(ctx, 2), dp(ctx, 10), dp(ctx, 6));
+                ViewGroup.LayoutParams blp = breadcrumb.getLayoutParams();
+                if (blp != null) {
+                    blp.height = dp(ctx, 38);
+                    breadcrumb.setLayoutParams(blp);
+                }
+                Object innerObj = null;
+                try { innerObj = XposedHelpers.getObjectField(breadcrumb, "x"); } catch (Throwable ignored) {}
+                if (innerObj instanceof View) {
+                    View inner = (View) innerObj;
+                    inner.setBackground(makePillBg(ctx, pillBg, pillStroke, 8f));
+                    inner.setPadding(dp(ctx, 4), dp(ctx, 2), dp(ctx, 4), dp(ctx, 2));
+                }
+            }
+
+            // 4. Hide mobile floating '+' FAB (action moved cleanly to Nautilus Headerbar '+')
+            if (speedDial != null) {
+                speedDial.setVisibility(View.GONE);
+                if (speedDial.getParent() instanceof View && !speedDial.getParent().equals(persistBar)) {
+                    ((View) speedDial.getParent()).setVisibility(View.GONE);
+                }
+            }
+
+            // 5. Style Persistent or Slide-out Left Sidebar (NavigationFrameLayout)
+            View drawerHost = (persistDrawer != null) ? persistDrawer : stdDrawer;
+            if (drawerHost instanceof ViewGroup) {
+                View navFrame = findByIdName(drawerHost, ctx.getResources(), "navigationFragment");
+                if (navFrame != null) {
+                    navFrame.setBackground(makeSidebarSurfaceBg(ctx, dark));
+                    navFrame.setElevation(0f);
+                    ViewGroup.LayoutParams nlp = navFrame.getLayoutParams();
+                    if (nlp != null && persistDrawer != null) {
+                        nlp.width = dp(ctx, 206);
+                        navFrame.setLayoutParams(nlp);
+                    }
+                }
+            }
+
+            // Auto-open persistent sidebar once on fresh desktop launch
+            if (persistDrawer != null && !sPersistentSidebarOpenedOnce) {
+                sPersistentSidebarOpenedOnce = true;
+                try {
+                    Class<?> pr3Cls = XposedHelpers.findClassIfExists("pr3", cl);
+                    if (pr3Cls != null) {
+                        Object setting = XposedHelpers.getStaticObjectField(pr3Cls, "c");
+                        if (setting != null) {
+                            XposedHelpers.callMethod(setting, "L", Boolean.TRUE);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " applyNautilusChrome err: " + t);
+        }
+    }
+
+    private void hookMaterialFilesFinderGrid(ClassLoader cl) {
+        // 0. Unlock native PersistentDrawerLayout (res/layout-sw600dp-land-v13) in Landscape PC Mode & Freeform!
+        //    TB321FU base is sw582dp (<600dp) and Freeform is ~524-670dp wide; bumping smallestScreenWidthDp -> 600
+        //    strictly when landscape & width >= 480dp unlocks split-pane Nautilus sidebar without changing DPI/scaling.
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "attachBaseContext", Context.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.thisObject == null || !param.thisObject.getClass().getName().endsWith("FileListActivity")) return;
+                        if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Context)) return;
+                        Context base = (Context) param.args[0];
+                        sMfAppContext = base.getApplicationContext();
+                        if (!isPcMode(base)) return;
+                        Configuration orig = base.getResources().getConfiguration();
+                        if (shouldEnablePersistentSidebar(orig) && orig.smallestScreenWidthDp < 600) {
+                            Configuration mod = new Configuration(orig);
+                            mod.smallestScreenWidthDp = 600;
+                            param.args[0] = base.createConfigurationContext(mod);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.hookAllMethods(Resources.class, "updateConfiguration", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (sMfAppContext == null || !isPcMode(sMfAppContext)) return;
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Configuration) {
+                            Configuration cfg = (Configuration) param.args[0];
+                            if (shouldEnablePersistentSidebar(cfg) && cfg.smallestScreenWidthDp < 600) {
+                                cfg.smallestScreenWidthDp = 600;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked PC-Mode-Only sw600dp-land Persistent Sidebar unlock for Material Files");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " sw600dp-land hook err: " + t);
+        }
+
+        // 0b. Keep mobile floating SpeedDial FAB hidden strictly in PC Mode (restored in Tablet Mode)
+        try {
+            Class<?> sdCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.ui.ThemedSpeedDialView", cl);
+            if (sdCls != null) {
+                XposedHelpers.findAndHookMethod(View.class, "setVisibility", int.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (sdCls.isInstance(param.thisObject) && param.args != null && param.args.length > 0) {
+                            Context vCtx = ((View) param.thisObject).getContext();
+                            if (!isPcMode(vCtx)) return;
+                            if (!Integer.valueOf(View.GONE).equals(param.args[0])) {
+                                param.args[0] = View.GONE;
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
+
+        // 0c. Style BreadcrumbLayout segments as Nautilus GTK4 Pathbar Pills (PC Mode only)
+        try {
+            Class<?> bcCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.filelist.BreadcrumbLayout", cl);
+            if (bcCls != null) {
+                XposedBridge.hookAllMethods(bcCls, "setData", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            View bc = (View) param.thisObject;
+                            Context ctx = bc.getContext();
+                            if (!isPcMode(ctx)) return;
+                            boolean dark = isDarkTheme(ctx);
+                            Object innerObj = XposedHelpers.getObjectField(bc, "x");
+                            if (!(innerObj instanceof LinearLayout)) return;
+                            LinearLayout inner = (LinearLayout) innerObj;
+                            int count = inner.getChildCount();
+                            int activeBg = dark ? Color.parseColor("#2AFFFFFF") : Color.parseColor("#FFFFFFFF");
+                            int activeStroke = dark ? Color.parseColor("#24FFFFFF") : Color.parseColor("#18000000");
+                            int textActive = dark ? Color.parseColor("#F5FFFFFF") : Color.parseColor("#EB1C1C1E");
+                            int textMuted = dark ? Color.parseColor("#A3FFFFFF") : Color.parseColor("#8C1C1C1E");
+                            Resources res = ctx.getResources();
+
+                            for (int i = 0; i < count; i++) {
+                                View seg = inner.getChildAt(i);
+                                if (!(seg instanceof ViewGroup)) continue;
+                                boolean isLast = (i == count - 1);
+                                seg.setPadding(dp(ctx, 8), dp(ctx, 2), dp(ctx, isLast ? 8 : 3), dp(ctx, 2));
+                                seg.setBackground(isLast ? makePillBg(ctx, activeBg, activeStroke, 6f) : null);
+
+                                ViewGroup vg = (ViewGroup) seg;
+                                for (int j = 0; j < vg.getChildCount(); j++) {
+                                    View ch = vg.getChildAt(j);
+                                    if (ch instanceof TextView) {
+                                        TextView tv = (TextView) ch;
+                                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+                                        tv.setTextColor(isLast ? textActive : textMuted);
+                                        tv.setTypeface(null, isLast ? Typeface.BOLD : Typeface.NORMAL);
+                                    } else if (ch instanceof ImageView) {
+                                        ch.setAlpha(0.45f);
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked BreadcrumbLayout.setData (Nautilus GTK4 Pathbar Pills)");
+            }
+        } catch (Throwable ignored) {}
+
+        // 0d. Style NavigationRecyclerView sidebar container cleanly (padding keeps 8dp rounded pill inset with zero clipping)
+        try {
+            Class<?> navRvCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.navigation.NavigationRecyclerView", cl);
+            if (navRvCls != null) {
+                XposedBridge.hookAllMethods(navRvCls, "onMeasure", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            View rv = (View) param.thisObject;
+                            Context ctx = rv.getContext();
+                            if (!isPcMode(ctx)) return;
+                            int padH = dp(ctx, 8);
+                            if (rv.getPaddingLeft() != padH || rv.getPaddingRight() != padH) {
+                                rv.setPadding(padH, dp(ctx, 8), padH, dp(ctx, 12));
+                            }
+                            rv.setBackgroundColor(Color.TRANSPARENT);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
+
+        // 1. Track GridLayoutManager spanCount changes so we only override Grid Mode (>=2), never List Mode (1)
+        try {
+            Class<?> glmCls = XposedHelpers.findClassIfExists("androidx.recyclerview.widget.GridLayoutManager", cl);
+            if (glmCls != null) {
+                for (String mName : new String[]{"t1", "setSpanCount"}) {
+                    try {
+                        XposedHelpers.findAndHookMethod(glmCls, mName, int.class, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                                    sLastMfSpanArg = (Integer) param.args[0];
+                                    NautilusActionButton vb = sViewToggleBtn;
+                                    if (vb != null) {
+                                        vb.post(() -> vb.setIconType(sLastMfSpanArg <= 1
+                                                ? NautilusActionButton.TYPE_VIEW_GRID
+                                                : NautilusActionButton.TYPE_VIEW_LIST));
+                                    }
+                                }
+                            }
+                        });
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. Hook FileListFragment.x (onActivityCreated) for Nautilus chrome + FileListFragment.F0() for Grid columns
+        try {
+            Class<?> flfCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.filelist.FileListFragment", cl);
+            if (flfCls != null) {
+                XposedBridge.hookAllMethods(flfCls, "x", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        applyNautilusChrome(cl, param.thisObject);
+                    }
+                });
+
+                XposedBridge.hookAllMethods(flfCls, "F0", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object frag = param.thisObject;
+                            if (sMfAppContext != null && !isPcMode(sMfAppContext)) return;
+                            if (sLastMfSpanArg <= 1) return; // List View stays 1 column
+                            Object lm = XposedHelpers.getObjectField(frag, "r3");
+                            if (lm == null) return;
+                            Object resObj = XposedHelpers.callMethod(frag, "n");
+                            if (!(resObj instanceof Resources)) return;
+                            int widthDp = ((Resources) resObj).getConfiguration().screenWidthDp;
+                            if (widthDp <= 0) return;
+
+                            // Subtract open PersistentDrawerLayout sidebar width so grid columns stay balanced
+                            int availDp = widthDp;
+                            try {
+                                Object binding = XposedHelpers.getObjectField(frag, "m3");
+                                if (binding != null) {
+                                    Object drawer = XposedHelpers.getObjectField(binding, "b");
+                                    if (drawer instanceof View) {
+                                        View navView = (View) XposedHelpers.callMethod(drawer, "b", 0x00800003 /* Gravity.START */);
+                                        if (navView != null && navView.getVisibility() == View.VISIBLE) {
+                                            Object nlp = navView.getLayoutParams();
+                                            boolean isOpen = nlp != null && Boolean.TRUE.equals(XposedHelpers.getObjectField(nlp, "c"));
+                                            if (isOpen) {
+                                                float density = ((Resources) resObj).getDisplayMetrics().density;
+                                                int sbDp = (navView.getWidth() > 0) ? Math.round(navView.getWidth() / Math.max(1f, density)) : 206;
+                                                availDp = Math.max(240, widthDp - sbDp);
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+
+                            // Compact macOS Finder / Nautilus grid density for 48x39dp folders (~105dp per cell)
+                            int targetSpan = Math.max(3, Math.min(8, (availDp + 40) / 105));
+                            try {
+                                XposedHelpers.callMethod(lm, "t1", targetSpan);
+                            } catch (Throwable ignored) {
+                                try { XposedHelpers.callMethod(lm, "setSpanCount", targetSpan); } catch (Throwable ignored2) {}
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " MF F0 hook err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked FileListFragment.{x,F0} (Nautilus chrome + 3-8 col compact grid)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " MF FileListFragment init err: " + t);
+        }
+
+        // 3. Adjust AspectRatioFrameLayout from 1.78 -> 1.82 (compact vertical tile height around 48x39dp Finder folder)
+        try {
+            Class<?> arCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.ui.AspectRatioFrameLayout", cl);
+            if (arCls != null) {
+                XposedBridge.hookAllMethods(arCls, "onMeasure", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.thisObject instanceof View && !isPcMode(((View) param.thisObject).getContext())) return;
+                            float cur = XposedHelpers.getFloatField(param.thisObject, "c");
+                            if (cur > 1.50f && cur < 1.95f && Math.abs(cur - 1.82f) > 0.01f) {
+                                XposedHelpers.setFloatField(param.thisObject, "c", 1.82f);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked AspectRatioFrameLayout (1.78 -> 1.82 compact Finder ratio)");
+            }
+        } catch (Throwable ignored) {}
+
+        // 4. Polish ALL 3 row/tile types synchronously before first onMeasure:
+        //    (a) Grid tiles (VERTICAL, 48x39dp folders + rounded Nautilus card + macOS Blue selection pill)
+        //    (b) Sidebar items (HORIZONTAL inside NavigationRecyclerView, 36dp rounded MacTahoe pills)
+        //    (c) List items (HORIZONTAL with descriptionText, compact 46dp desktop Finder rows)
+        try {
+            XposedBridge.hookAllMethods(LinearLayout.class, "onMeasure", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        View root = (View) param.thisObject;
+                        if (root == null || !root.getClass().getName().contains("CheckableForegroundLinearLayout")) return;
+                        LinearLayout ll = (LinearLayout) root;
+                        Context ctx = ll.getContext();
+                        if (!isPcMode(ctx)) return;
+                        Resources res = ctx.getResources();
+                        boolean dark = isDarkTheme(ctx);
+                        int selPill = dark ? Color.parseColor("#3A0A84FF") : Color.parseColor("#24007AFF");
+                        int prsPill = dark ? Color.parseColor("#16FFFFFF") : Color.parseColor("#0C000000");
+
+                        // --- (a) GRID ITEM ---
+                        if (ll.getOrientation() == LinearLayout.VERTICAL) {
+                            View dirThumb = findByIdName(ll, res, "directoryThumbnailImage");
+                            if (dirThumb == null) return;
+
+                            if (!Boolean.TRUE.equals(ll.getTag(TAG_MF_GRID_POLISHED))) {
+                                ll.setTag(TAG_MF_GRID_POLISHED, Boolean.TRUE);
+                                ll.setBackground(makeSelectablePillBg(ctx, selPill, prsPill, 10f));
+                                ll.setPadding(dp(ctx, 2), dp(ctx, 2), dp(ctx, 2), dp(ctx, 2));
+
+                                // Compact macOS Finder folder proportions (48x39dp centered icon)
+                                View arFrame = ll.getChildAt(0);
+                                if (arFrame != null && arFrame.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) arFrame.getLayoutParams();
+                                    mlp.topMargin = dp(ctx, 4);
+                                    mlp.setMarginStart(dp(ctx, 4));
+                                    mlp.setMarginEnd(dp(ctx, 4));
+                                    arFrame.setLayoutParams(mlp);
+                                }
+                                FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(
+                                        dp(ctx, 48), dp(ctx, 39), Gravity.CENTER);
+                                dirThumb.setPadding(0, 0, 0, 0);
+                                dirThumb.setLayoutParams(dLp);
+
+                                // Soften clunky wireframe thumbnailOutlineView into subtle rounded Nautilus file card
+                                View outline = findByIdName(ll, res, "thumbnailOutlineView");
+                                if (outline != null) {
+                                    int cardBg = dark ? Color.parseColor("#10FFFFFF") : Color.parseColor("#08000000");
+                                    int cardStroke = dark ? Color.parseColor("#18FFFFFF") : Color.parseColor("#14000000");
+                                    outline.setBackground(makePillBg(ctx, cardBg, cardStroke, 10f));
+                                }
+
+                                // Compact bottom label row
+                                View bottomRow = ll.getChildCount() > 1 ? ll.getChildAt(1) : null;
+                                if (bottomRow instanceof LinearLayout) {
+                                    ViewGroup.LayoutParams blp = bottomRow.getLayoutParams();
+                                    if (blp != null) {
+                                        blp.height = dp(ctx, 32);
+                                        if (blp instanceof ViewGroup.MarginLayoutParams) {
+                                            ((ViewGroup.MarginLayoutParams) blp).bottomMargin = dp(ctx, 2);
+                                        }
+                                        bottomRow.setLayoutParams(blp);
+                                    }
+                                    LinearLayout br = (LinearLayout) bottomRow;
+                                    br.setPadding(dp(ctx, 3), 0, dp(ctx, 1), 0);
+                                    for (int i = 0; i < br.getChildCount(); i++) {
+                                        View ch = br.getChildAt(i);
+                                        String nm = idName(res, ch.getId());
+                                        if ("iconLayout".equals(nm)) {
+                                            ViewGroup.LayoutParams ilp = ch.getLayoutParams();
+                                            ilp.width = dp(ctx, 18);
+                                            ilp.height = dp(ctx, 18);
+                                            ch.setPadding(dp(ctx, 1), dp(ctx, 1), dp(ctx, 1), dp(ctx, 1));
+                                            ch.setLayoutParams(ilp);
+                                        } else if (ch instanceof TextView) {
+                                            TextView tv = (TextView) ch;
+                                            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+                                            tv.setGravity(Gravity.CENTER);
+                                            tv.setMaxLines(2);
+                                            tv.setPadding(dp(ctx, 2), 0, dp(ctx, 2), 0);
+                                        } else if (ch.getClass().getSimpleName().contains("ImageButton")) {
+                                            ViewGroup.LayoutParams mlp2 = ch.getLayoutParams();
+                                            mlp2.width = dp(ctx, 18);
+                                            mlp2.height = dp(ctx, 26);
+                                            if (mlp2 instanceof ViewGroup.MarginLayoutParams) {
+                                                ((ViewGroup.MarginLayoutParams) mlp2).setMarginEnd(0);
+                                            }
+                                            ch.setPadding(dp(ctx, 1), dp(ctx, 2), dp(ctx, 1), dp(ctx, 2));
+                                            ch.setAlpha(0.50f);
+                                            ch.setLayoutParams(mlp2);
+                                        }
+                                    }
+                                }
+                            }
+
+                            View iconLayout = findByIdName(ll, res, "iconLayout");
+                            if (iconLayout != null) {
+                                int wantVis = (dirThumb.getVisibility() == View.VISIBLE) ? View.GONE : View.VISIBLE;
+                                if (iconLayout.getVisibility() != wantVis) {
+                                    iconLayout.setVisibility(wantVis);
+                                }
+                            }
+                            return;
+                        }
+
+                        // --- (b) NAUTILUS SIDEBAR ITEM (inside NavigationRecyclerView) ---
+                        Object parent = ll.getParent();
+                        if (parent != null && parent.getClass().getName().contains("NavigationRecyclerView")) {
+                            int rowH = dp(ctx, 38);
+                            if (!Boolean.TRUE.equals(ll.getTag(TAG_MF_NAV_POLISHED))) {
+                                ll.setTag(TAG_MF_NAV_POLISHED, Boolean.TRUE);
+                                ll.setBackground(makeSelectablePillBg(ctx, selPill, prsPill, 8f));
+                                ll.setPadding(dp(ctx, 10), dp(ctx, 2), dp(ctx, 10), dp(ctx, 2));
+                                ll.setMinimumHeight(rowH);
+                                ViewGroup.LayoutParams lp = ll.getLayoutParams();
+                                if (lp != null) {
+                                    lp.height = rowH;
+                                    if (lp instanceof ViewGroup.MarginLayoutParams) {
+                                        ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                                        mlp.setMarginStart(0);
+                                        mlp.setMarginEnd(0);
+                                        mlp.topMargin = dp(ctx, 1);
+                                        mlp.bottomMargin = dp(ctx, 1);
+                                    }
+                                    ll.setLayoutParams(lp);
+                                }
+                                View navIcon = findByIdName(ll, res, "iconImage");
+                                if (navIcon != null && navIcon.getLayoutParams() != null) {
+                                    ViewGroup.LayoutParams ilp = navIcon.getLayoutParams();
+                                    ilp.width = dp(ctx, 18);
+                                    ilp.height = dp(ctx, 18);
+                                    if (ilp instanceof ViewGroup.MarginLayoutParams) {
+                                        ((ViewGroup.MarginLayoutParams) ilp).setMarginEnd(dp(ctx, 10));
+                                    }
+                                    navIcon.setLayoutParams(ilp);
+                                }
+                                View title = findByIdName(ll, res, "titleText");
+                                if (title instanceof TextView) {
+                                    ((TextView) title).setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f);
+                                }
+                                View sub = findByIdName(ll, res, "subtitleText");
+                                if (sub instanceof TextView) {
+                                    ((TextView) sub).setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+                                    sub.setAlpha(0.62f);
+                                }
+                            }
+                            if (param.args != null && param.args.length >= 2) {
+                                param.args[1] = View.MeasureSpec.makeMeasureSpec(rowH, View.MeasureSpec.EXACTLY);
+                            }
+                            return;
+                        }
+
+                        // --- (c) DESKTOP FILE LIST ITEM (HORIZONTAL, compact 46dp Finder row) ---
+                        View desc = findByIdName(ll, res, "descriptionText");
+                        if (desc != null) {
+                            int listH = dp(ctx, 46);
+                            if (!Boolean.TRUE.equals(ll.getTag(TAG_MF_LIST_POLISHED))) {
+                                ll.setTag(TAG_MF_LIST_POLISHED, Boolean.TRUE);
+                                ll.setBackground(makeSelectablePillBg(ctx, selPill, prsPill, 8f));
+                                ll.setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 4), dp(ctx, 2));
+                                ll.setMinimumHeight(listH);
+                                ViewGroup.LayoutParams lp = ll.getLayoutParams();
+                                if (lp != null) {
+                                    lp.height = listH;
+                                    if (lp instanceof ViewGroup.MarginLayoutParams) {
+                                        ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                                        mlp.setMarginStart(0);
+                                        mlp.setMarginEnd(0);
+                                        mlp.topMargin = dp(ctx, 1);
+                                        mlp.bottomMargin = dp(ctx, 1);
+                                    }
+                                    ll.setLayoutParams(lp);
+                                }
+                                View iconLay = findByIdName(ll, res, "iconLayout");
+                                if (iconLay != null && iconLay.getLayoutParams() != null) {
+                                    ViewGroup.LayoutParams ilp = iconLay.getLayoutParams();
+                                    ilp.width = dp(ctx, 34);
+                                    ilp.height = dp(ctx, 34);
+                                    if (ilp instanceof ViewGroup.MarginLayoutParams) {
+                                        ((ViewGroup.MarginLayoutParams) ilp).setMarginStart(dp(ctx, 2));
+                                        ((ViewGroup.MarginLayoutParams) ilp).setMarginEnd(dp(ctx, 10));
+                                    }
+                                    iconLay.setPadding(dp(ctx, 2), dp(ctx, 2), dp(ctx, 2), dp(ctx, 2));
+                                    iconLay.setLayoutParams(ilp);
+                                }
+                                View name = findByIdName(ll, res, "nameText");
+                                if (name instanceof TextView) {
+                                    ((TextView) name).setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.0f);
+                                }
+                                if (desc instanceof TextView) {
+                                    ((TextView) desc).setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+                                    desc.setAlpha(0.62f);
+                                }
+                                View menuBtn = findByIdName(ll, res, "menuButton");
+                                if (menuBtn != null) {
+                                    menuBtn.setAlpha(0.50f);
+                                }
+                            }
+                            if (param.args != null && param.args.length >= 2) {
+                                param.args[1] = View.MeasureSpec.makeMeasureSpec(listH, View.MeasureSpec.EXACTLY);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked LinearLayout.onMeasure (Nautilus Grid/List/Sidebar zero-flash styling)");
+        } catch (Throwable ignored) {}
+    }
+
+    /** Crisp vector macOS / GNOME Nautilus headerbar action button (Up, New+, Grid/List). */
+    private static class NautilusActionButton extends View {
+        static final int TYPE_UP = 0;
+        static final int TYPE_NEW = 1;
+        static final int TYPE_VIEW_GRID = 2;
+        static final int TYPE_VIEW_LIST = 3;
+
+        private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+        private int iconType;
+        private final boolean dark;
+
+        NautilusActionButton(Context c, int type, boolean dark) {
+            super(c);
+            this.iconType = type;
+            this.dark = dark;
+            setClickable(true);
+            setFocusable(true);
+            int bgNorm = dark ? Color.parseColor("#14FFFFFF") : Color.parseColor("#0B000000");
+            int bgPress = dark ? Color.parseColor("#28FFFFFF") : Color.parseColor("#18000000");
+            int stroke = dark ? Color.parseColor("#1CFFFFFF") : Color.parseColor("#14000000");
+            StateListDrawable sld = new StateListDrawable();
+            sld.addState(new int[]{android.R.attr.state_pressed}, makePillBg(c, bgPress, stroke, 7f));
+            sld.addState(new int[]{android.R.attr.state_hovered}, makePillBg(c, bgPress, stroke, 7f));
+            sld.addState(new int[]{}, makePillBg(c, bgNorm, stroke, 7f));
+            setBackground(sld);
+
+            int fg = dark ? Color.parseColor("#E6FFFFFF") : Color.parseColor("#D91C1C1E");
+            strokeP.setColor(fg);
+            strokeP.setStyle(Paint.Style.STROKE);
+            strokeP.setStrokeCap(Paint.Cap.ROUND);
+            strokeP.setStrokeJoin(Paint.Join.ROUND);
+            fillP.setColor(fg);
+            fillP.setStyle(Paint.Style.FILL);
+        }
+
+        void setIconType(int type) {
+            if (this.iconType != type) {
+                this.iconType = type;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            float s = Math.min(w, h);
+            float cx = w * 0.5f, cy = h * 0.5f;
+            strokeP.setStrokeWidth(Math.max(2f, s * 0.068f));
+
+            if (iconType == TYPE_UP) {
+                // Crisp chevron left (<)
+                float dx = s * 0.14f, dy = s * 0.20f;
+                canvas.drawLine(cx + dx * 0.55f, cy - dy, cx - dx * 0.85f, cy, strokeP);
+                canvas.drawLine(cx - dx * 0.85f, cy, cx + dx * 0.55f, cy + dy, strokeP);
+            } else if (iconType == TYPE_NEW) {
+                // Crisp plus (+)
+                float r = s * 0.21f;
+                canvas.drawLine(cx - r, cy, cx + r, cy, strokeP);
+                canvas.drawLine(cx, cy - r, cx, cy + r, strokeP);
+            } else if (iconType == TYPE_VIEW_GRID) {
+                // 2x2 rounded grid squares
+                float box = s * 0.17f;
+                float gap = s * 0.07f;
+                float cr = box * 0.28f;
+                float x0 = cx - box - gap * 0.5f;
+                float x1 = cx + gap * 0.5f;
+                float y0 = cy - box - gap * 0.5f;
+                float y1 = cy + gap * 0.5f;
+                rf.set(x0, y0, x0 + box, y0 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
+                rf.set(x1, y0, x1 + box, y0 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
+                rf.set(x0, y1, x0 + box, y1 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
+                rf.set(x1, y1, x1 + box, y1 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
+            } else {
+                // 3 horizontal list bars
+                float xL = cx - s * 0.22f, xR = cx + s * 0.22f;
+                float dy = s * 0.15f;
+                canvas.drawLine(xL, cy - dy, xR, cy - dy, strokeP);
+                canvas.drawLine(xL, cy, xR, cy, strokeP);
+                canvas.drawLine(xL, cy + dy, xR, cy + dy, strokeP);
+            }
+        }
+    }
+
+    /** Crisp vector macOS Finder icon (squircle blue/silver split face with iconic smile). */
+    private static class FinderDockIcon extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF bgRect = new RectF();
+        private final Path clipPath = new Path();
+        private final Path rightFace = new Path();
+        private final Path smilePath = new Path();
+
+        FinderDockIcon(Context c) {
+            super(c);
+            strokeP.setStyle(Paint.Style.STROKE);
+            strokeP.setStrokeCap(Paint.Cap.ROUND);
+            strokeP.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float pad = Math.min(w, h) * 0.06f;
+            float s = Math.min(w, h) - 2f * pad;
+            float ox = (w - s) / 2f;
+            float oy = (h - s) / 2f;
+            float cr = s * 0.23f;
+
+            bgRect.set(ox, oy, ox + s, oy + s);
+            clipPath.reset();
+            clipPath.addRoundRect(bgRect, cr, cr, Path.Direction.CW);
+
+            canvas.save();
+            canvas.clipPath(clipPath);
+
+            // Left blue half gradient
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(ox, oy, ox, oy + s,
+                    Color.parseColor("#49B6FF"), Color.parseColor("#166BFF"), Shader.TileMode.CLAMP));
+            canvas.drawRect(bgRect, p);
+
+            // Right silver-white half with Finder nose curve
+            rightFace.reset();
+            rightFace.moveTo(ox + s * 0.54f, oy);
+            rightFace.lineTo(ox + s, oy);
+            rightFace.lineTo(ox + s, oy + s);
+            rightFace.lineTo(ox + s * 0.56f, oy + s);
+            rightFace.cubicTo(ox + s * 0.48f, oy + s * 0.78f, ox + s * 0.47f, oy + s * 0.64f, ox + s * 0.55f, oy + s * 0.58f);
+            rightFace.lineTo(ox + s * 0.45f, oy + s * 0.58f);
+            rightFace.cubicTo(ox + s * 0.44f, oy + s * 0.34f, ox + s * 0.48f, oy + s * 0.16f, ox + s * 0.54f, oy);
+            rightFace.close();
+            p.setShader(new LinearGradient(ox + s * 0.5f, oy, ox + s, oy + s,
+                    Color.parseColor("#F5F9FF"), Color.parseColor("#D5E4FF"), Shader.TileMode.CLAMP));
+            canvas.drawPath(rightFace, p);
+            p.setShader(null);
+
+            // Subtle nose contour line
+            strokeP.setColor(Color.parseColor("#3510386B"));
+            strokeP.setStrokeWidth(Math.max(1.2f, s * 0.025f));
+            canvas.drawPath(rightFace, strokeP);
+
+            // Two vertical rounded Finder eyes
+            p.setColor(Color.parseColor("#1C2536"));
+            float eyeW = s * 0.068f;
+            float eyeH = s * 0.145f;
+            float eyeY = oy + s * 0.30f;
+            canvas.drawRoundRect(new RectF(ox + s * 0.25f, eyeY, ox + s * 0.25f + eyeW, eyeY + eyeH),
+                    eyeW * 0.5f, eyeW * 0.5f, p);
+            canvas.drawRoundRect(new RectF(ox + s * 0.68f, eyeY, ox + s * 0.68f + eyeW, eyeY + eyeH),
+                    eyeW * 0.5f, eyeW * 0.5f, p);
+
+            // Classic Finder smile arc
+            smilePath.reset();
+            smilePath.moveTo(ox + s * 0.23f, oy + s * 0.68f);
+            smilePath.cubicTo(ox + s * 0.38f, oy + s * 0.84f, ox + s * 0.62f, oy + s * 0.84f, ox + s * 0.77f, oy + s * 0.68f);
+            strokeP.setColor(Color.parseColor("#1C2536"));
+            strokeP.setStrokeWidth(Math.max(2f, s * 0.058f));
+            canvas.drawPath(smilePath, strokeP);
+
+            canvas.restore();
+
+            // Crisp outer glass edge
+            strokeP.setColor(Color.parseColor("#44FFFFFF"));
+            strokeP.setStrokeWidth(Math.max(1f, s * 0.024f));
+            canvas.drawRoundRect(bgRect, cr, cr, strokeP);
+        }
+    }
+
+    /** Crisp 9-tile macOS Sequoia Launchpad icon drawn on Canvas. */
+    private static class LaunchpadDockIcon extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+        private final int[] tileColors = new int[]{
+            Color.parseColor("#FF5F56"), Color.parseColor("#FF9F0A"), Color.parseColor("#FFD60A"),
+            Color.parseColor("#30D158"), Color.parseColor("#0A84FF"), Color.parseColor("#5E5CE6"),
+            Color.parseColor("#BF5AF2"), Color.parseColor("#FF375F"), Color.parseColor("#64D2FF")
+        };
+
+        LaunchpadDockIcon(Context c) { super(c); }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float pad = Math.min(w, h) * 0.06f;
+            float s = Math.min(w, h) - 2f * pad;
+            float ox = (w - s) / 2f;
+            float oy = (h - s) / 2f;
+            rf.set(ox, oy, ox + s, oy + s);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.parseColor("#E624262E"));
+            canvas.drawRoundRect(rf, s * 0.23f, s * 0.23f, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, s * 0.028f));
+            p.setColor(Color.parseColor("#48FFFFFF"));
+            canvas.drawRoundRect(rf, s * 0.23f, s * 0.23f, p);
+            p.setStyle(Paint.Style.FILL);
+
+            float inner = s * 0.72f;
+            float startX = ox + (s - inner) / 2f;
+            float startY = oy + (s - inner) / 2f;
+            float gap = inner * 0.11f;
+            float tile = (inner - 2f * gap) / 3f;
+            float cr = tile * 0.28f;
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    p.setColor(tileColors[r * 3 + c]);
+                    float x = startX + c * (tile + gap);
+                    float y = startY + r * (tile + gap);
+                    rf.set(x, y, x + tile, y + tile);
+                    canvas.drawRoundRect(rf, cr, cr, p);
+                }
+            }
+        }
+    }
+}
