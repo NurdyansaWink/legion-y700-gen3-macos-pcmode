@@ -26,8 +26,8 @@ BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 
 MODULE_VERSION = "v1.4.0"
-HOOK_VERSION = "v2.5.0"
-MENUBAR_VERSION = "v2.3.0"
+HOOK_VERSION = "v2.6.0"
+MENUBAR_VERSION = "v2.4.0"
 
 
 def run(cmd: list[str]) -> str:
