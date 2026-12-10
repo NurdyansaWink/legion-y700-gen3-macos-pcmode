@@ -40,29 +40,37 @@ Systemless macOS Sequoia desktop transformation for **Lenovo Legion Tab Y700 Gen
 
 Captured directly from a Lenovo Legion Tab Y700 Gen 3 (`TB321FU`, `2560 × 1600`, `360 dpi` PC Mode / `440 dpi` Tablet Mode).
 
-| Desktop PC Mode (`360 dpi`, Freeform Windows) | Material Files Nautilus / Finder (Freeform) |
+| Desktop PC Mode (`360 dpi`, Freeform Windows & Finder Status Bar) | macOS Control Center Popover (Top-Right Glass Grid) |
 |---|---|
-| ![Desktop PC Mode Overview](docs/screenshots/01_desktop_overview_360dpi.png) | ![Finder Nautilus Freeform](docs/screenshots/02_finder_nautilus_freeform.png) |
+| ![Desktop PC Mode Overview](docs/screenshots/01_desktop_overview_360dpi.png) | ![macOS Control Center Popover](docs/screenshots/07_control_center_popover.png) |
 
-| Material Files Maximized (Traffic Lights Preserved) | Top Menu Bar `View` DPI & Orientation Picker |
+| Spotlight Search Modal (GPU Blur + Inline Calculator) | About This Legion Glass Modal (Adreno 750 Blur) |
 |---|---|
-| ![Finder Maximized](docs/screenshots/03_finder_nautilus_maximized.png) | ![Menu Bar View DPI Picker](docs/screenshots/04_menubar_view_dpi_picker.png) |
+| ![Spotlight Search Modal](docs/screenshots/08_spotlight_search_modal.png) | ![About This Legion Modal](docs/screenshots/09_about_this_legion.png) |
 
-| Portrait PC Mode (`1600 × 2560`, 4-Way Rotation) | Tablet Mode Isolation (`440 dpi`, Stock UI) |
+| Material Files Maximized (Traffic Lights + Status Bar) | Material Files Nautilus / Finder (Freeform) |
 |---|---|
-| ![Portrait PC Mode](docs/screenshots/05_portrait_pcmode.png) | ![Tablet Mode Isolation](docs/screenshots/06_tablet_mode_isolation.png) |
+| ![Finder Maximized](docs/screenshots/03_finder_nautilus_maximized.png) | ![Finder Nautilus Freeform](docs/screenshots/02_finder_nautilus_freeform.png) |
+
+| Top Menu Bar `View` DPI & Orientation Picker | Portrait PC Mode (`1600 × 2560`, 4-Way Rotation) |
+|---|---|
+| ![Menu Bar View DPI Picker](docs/screenshots/04_menubar_view_dpi_picker.png) | ![Portrait PC Mode](docs/screenshots/05_portrait_pcmode.png) |
+
+| Tablet Mode Isolation (`440 dpi`, Stock UI) | |
+|---|---|
+| ![Tablet Mode Isolation](docs/screenshots/06_tablet_mode_isolation.png) | |
 
 ---
 
 ## Features
 
 * **Portrait & 4-Way Rotation in PC Mode:** Removes ZUI's hardcoded `SCREEN_ORIENTATION_LANDSCAPE` lock in `DisplayContent.getOrientation` and `PcModeBlackAnimation.fixOrientation`, while preserving fullscreen landscape games and external DisplayPort monitors.
-* **macOS Traffic Lights & Freeform Defaults:** Moves `[Close, Minimize, Maximize]` to the left with optically centered window titles, forces standard apps to open in centered Freeform windows instead of inherited fullscreen XMLs, and keeps Traffic Lights visible when maximized (auto-hiding for games and immersive video).
-* **Floating Centered Glassmorphic Dock:** Uniform `36dp` icons with permanent vector **Finder** (Material Files) and **Launchpad** icons, centered in both Landscape and Portrait.
-* **macOS Top Menu Bar (`MacMenuBarCompanion v2.1.1`):** Interactive `Apple`, `File`, `View`, and `Window` menus, 1-tap Rotate button, live Wi-Fi/Battery/Clock, zero Dim Layer, and automatic hiding on fullscreen/top windows and Tablet Mode.
-* **Universal PC-Mode-Only Auto-DPI (`360 dpi` ↔ `440 dpi`):** Automatically switches display density to `360 dpi` (`1138 × 711dp`, `sw711dp` tablet/laptop breakpoint) when entering PC Mode so every app scales cleanly like a desktop, and restores `440 dpi` in Tablet Mode. Uses public `IBinder.transact(12)` with `WRITE_SECURE_SETTINGS` (zero polling, zero lockscreen flicker, zero Xposed injection into user/banking apps). Includes a 1-tap `340 / 360 / 380 / 400 / 440 dpi` switcher in the `View` menu.
-* **GNOME Nautilus / macOS Finder Layout for Material Files (PC Mode Only):** Enables Material Files' native `PersistentDrawerLayout` (`206dp` split-pane left sidebar), `44dp` flat headerbar with 3 vector buttons (`Up`, `New Folder/File`, `Grid/List`), GTK4-style Pathbar pills, hides the mobile floating `+` FAB, renders `48 × 39dp` Sky-Blue 3D folders in a `3-8` column grid, and compacts List View to `46dp`. Automatically reverts to stock Material Files in Tablet Mode.
-* **Typography & Cursor:** Bundles 18 weights of the open-source **Inter** font family (`SIL OFL 1.1`) and a macOS black-with-white-outline pointer cursor via RRO.
+* **macOS Traffic Lights, Hover Glyphs & Sequoia Window Tiling:** Moves `[Close, Minimize, Maximize]` to the left with synchronized hover glyphs (`×`, `−`, `⤢`), dimmed unfocused state, Freeform window defaults, preserved Traffic Lights when maximized, and a long-press Green button menu (`Tile Left/Right Half`, `Fill Safe Desktop`, `Center Window`) powered natively via WM Shell `WindowContainerTransaction`.
+* **Deduplicated Floating Glass Dock:** Uniform `36dp` icons centered in Landscape and Portrait, with permanent **Finder** (live active dot, deduplicated against running Material Files) and **Launchpad** icons, adaptive Light/Dark glass surface, and smooth mouse hover magnification (`1.15x`) + tooltips.
+* **SurfaceFlinger GPU Blur, Spotlight, Control Center & About Dialog (`MacMenuBarCompanion v2.2.0`):** Unlocks native Snapdragon 8 Gen 3 GPU background blur (`ro.surface_flinger.supports_background_blur=1`), adapts the Top Menu Bar automatically to Light/Dark themes, provides a blurred **Spotlight Search** modal (instant app search + inline math calculator + quick commands), a top-right **macOS Control Center** popover (`Wi-Fi`, `Bluetooth`, `Auto-Rotate`, `Dark Mode`, Display/Volume sliders, `340..440` DPI bar, Stylus Pill toggle), and an **About This Legion** hardware card.
+* **Universal PC-Mode-Only Auto-DPI (`360 dpi` ↔ `440 dpi`) & Auto-Hide Stylus Pill:** Automatically switches display density to `360 dpi` (`1138 × 711dp`, `sw711dp`) and hides Lenovo's edge stylus pill (`pen_floating_all=0`) in PC Mode, then restores `440 dpi` and `pen_floating_all=1` in Tablet Mode. Uses public `IBinder.transact(12)` with `WRITE_SECURE_SETTINGS` (zero polling, zero lockscreen flicker, zero Xposed injection into user/banking apps).
+* **GNOME Nautilus / macOS Finder Layout for Material Files (PC Mode Only):** Enables Material Files' native `PersistentDrawerLayout` (`206dp` split-pane left sidebar), clean single-line `44dp` headerbar with 3 vector buttons (`Up`, `New Folder/File`, `Grid/List`), GTK4-style Pathbar pills, hidden mobile FAB, `48 × 39dp` Sky-Blue 3D folders (`3-8` columns), `46dp` List View, and a bottom **Finder Status Bar** (`item count · available storage`). Reverts cleanly to stock Material Files in Tablet Mode.
+* **Typography & 18-State macOS Cursor Set:** Bundles 18 weights of the open-source **Inter** font family (`SIL OFL 1.1`) and 18 macOS vector pointer states (`arrow`, `hand`, `text`, `grab`, `grabbing`, 4 resize arrows, `all_scroll`, `crosshair`, `copy`, `alias`, `context_menu`, `nodrop`, `help`, `zoom_in`, `zoom_out`; `20/20` framework idmap).
 * **Play Integrity & Banking Friendly:** Xposed scope is restricted strictly to `system`, `com.android.systemui`, and `me.zhanghai.android.files`.
 
 ---
@@ -71,16 +79,16 @@ Captured directly from a Lenovo Legion Tab Y700 Gen 3 (`TB321FU`, `2560 × 1600`
 
 ```mermaid
 flowchart TD
-    Boot["Magisk Module: zui_macos_pcmode v1.2.1"] --> RRO["3 Systemless RRO Overlays (SystemUI, Cursor, Material Files)"]
-    Boot --> Fonts["18-Weight Inter Font Family (SIL OFL 1.1)"]
-    Boot --> Guard["service.sh: Auto-Enable RROs, Boot DPI Sync, Safe-Mode Guard"]
+    Boot["Magisk Module: zui_macos_pcmode v1.3.0"] --> RRO["3 Systemless RROs (SystemUI, 18-State Cursor, Material Files)"]
+    Boot --> Blur["system.prop: SurfaceFlinger GPU Blur (Adreno 750) + Inter Fonts"]
+    Boot --> Guard["service.sh: Auto-Enable RROs, Boot DPI/Stylus Sync, Safe-Mode Guard"]
 
-    Hook["ZuiMacOSHook v2.3.2 (Vector / Xposed)"] --> WM["system_server: 4-Way PC Rotation, Freeform Default, Safe Bounds"]
-    Hook --> SysUI["com.android.systemui: Left Traffic Lights, Floating Dock, Maximized Caption"]
-    Hook --> Finder["me.zhanghai.android.files: PC-Mode-Only Nautilus Sidebar, Pathbar, 48x39dp Folders"]
+    Hook["ZuiMacOSHook v2.4.0 (Vector / Xposed)"] --> WM["system_server: 4-Way PC Rotation, Freeform Default, Safe Bounds"]
+    Hook --> SysUI["com.android.systemui: Traffic Lights + Tiling, Deduped Hover Dock"]
+    Hook --> Finder["me.zhanghai.android.files: PC-Mode-Only Nautilus Sidebar, Pathbar, Status Bar"]
 
-    Companion["MacMenuBarCompanion v2.1.1 (AccessibilityService)"] --> Bar["Top Menu Bar Overlay (26-28dp, Auto-Hide Fullscreen & Tablet)"]
-    Companion --> DPI["Auto-DPI Observer: 360dpi PC Mode <-> 440dpi Tablet Mode"]
+    Companion["MacMenuBarCompanion v2.2.0 (AccessibilityService)"] --> Bar["Adaptive Top Menu Bar + Control Center + Spotlight + About Legion"]
+    Companion --> DPI["Auto-DPI (360 <-> 440 dpi) & Auto-Hide Stylus Pill Observer"]
 ```
 
 Detailed technical notes on the ZUI 17.5 hooks and bytecode findings live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -103,11 +111,11 @@ cd legion-y700-gen3-macos-pcmode
 ### Method 2: Manual On-Device Install (No PC Required)
 
 1. Download these 3 files from **GitHub Releases** and verify `SHA256SUMS.txt`:
-   * `zui_macos_pcmode_v1.2.1.zip`
-   * `ZuiMacOSHook_v2.3.2.apk`
-   * `MacMenuBarCompanion_v2.1.1.apk`
-2. Open **Magisk Manager** → **Modules** → **Install from storage** → select `zui_macos_pcmode_v1.2.1.zip` (do not reboot yet).
-3. Install `ZuiMacOSHook_v2.3.2.apk` and `MacMenuBarCompanion_v2.1.1.apk`.
+   * `zui_macos_pcmode_v1.3.0.zip`
+   * `ZuiMacOSHook_v2.4.0.apk`
+   * `MacMenuBarCompanion_v2.2.0.apk`
+2. Open **Magisk Manager** → **Modules** → **Install from storage** → select `zui_macos_pcmode_v1.3.0.zip` (do not reboot yet).
+3. Install `ZuiMacOSHook_v2.4.0.apk` and `MacMenuBarCompanion_v2.2.0.apk`.
 4. Open **Vector / LSPosed Manager** → enable **Legion macOS PC Hook** → select **ONLY** these 3 scopes:
    * `System Framework` (`system`)
    * `System UI` (`com.android.systemui`)
