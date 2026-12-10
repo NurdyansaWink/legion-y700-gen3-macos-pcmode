@@ -120,19 +120,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.1: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.6.2: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.1: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.6.2: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.1: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.6.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1191,6 +1191,48 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " WorkNavBaseAdapter hook err: " + t);
         }
+
+        // Hook FixAdapter & CommonAdapter add/remove mutations so pinning an app immediately
+        // unhides mFixRecyclerView (avoids RecyclerView GONE -> childCount==0 deadlock).
+        String[] dockAdapters = new String[] {
+            "com.android.systemui.pcmode.nav.FixAdapter",
+            "com.android.systemui.pcmode.nav.CommonAdapter",
+            "com.android.systemui.pcmode.nav.WorkNavBaseAdapter"
+        };
+        String[] mutMethods = new String[] {"addItem", "addItem$1", "addShortcut", "removeItem", "onRemoveItem"};
+        XC_MethodHook dockMutationHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                View dock = sWorkNavDock;
+                if (dock == null) return;
+                dock.post(() -> {
+                    try {
+                        if (isPcMode(dock.getContext())) {
+                            syncDockRecyclerVisibility(dock.getContext(), dock);
+                            dock.requestLayout();
+                            applyCenterTranslation(dock.getContext(), dock);
+                        }
+                    } catch (Throwable ignored) {}
+                });
+                dock.postDelayed(() -> {
+                    try {
+                        if (isPcMode(dock.getContext())) {
+                            syncDockRecyclerVisibility(dock.getContext(), dock);
+                            applyCenterTranslation(dock.getContext(), dock);
+                        }
+                    } catch (Throwable ignored) {}
+                }, 180);
+            }
+        };
+        for (String clsName : dockAdapters) {
+            try {
+                Class<?> c = XposedHelpers.findClassIfExists(clsName, cl);
+                if (c == null) continue;
+                for (String m : mutMethods) {
+                    try { XposedBridge.hookAllMethods(c, m, dockMutationHook); } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     // Bridge ZUI 17.5's native floating PC Mode Quick Panel (NavPanelManager) and Notification
@@ -1479,18 +1521,6 @@ public class MainHook implements IXposedHookLoadPackage {
                             }
                         }
                     }
-                } else if (ch.getClass().getSimpleName().contains("RecyclerView")) {
-                    if (ch instanceof ViewGroup && ((ViewGroup) ch).getChildCount() == 0) {
-                        ch.setVisibility(View.GONE);
-                        if (i + 1 < dg.getChildCount()) {
-                            View nxt = dg.getChildAt(i + 1);
-                            if (nxt.getClass() == View.class && !Boolean.TRUE.equals(nxt.getTag(TAG_MACOS_DOCK_ITEM))) {
-                                nxt.setVisibility(View.GONE);
-                            }
-                        }
-                    } else {
-                        ch.setVisibility(View.VISIBLE);
-                    }
                 }
             }
             if (!hasMacItems) {
@@ -1541,6 +1571,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 divLp.setMarginEnd(dp(ctx, 8));
                 dg.addView(div, 2, divLp);
             }
+            syncDockRecyclerVisibility(ctx, dock);
         }
 
         // Tighten WorkNavLayout itself to WRAP_CONTENT so the floating glass pill hugs its icons!
@@ -1568,6 +1599,108 @@ public class MainHook implements IXposedHookLoadPackage {
                 ((LinearLayout) dock.getParent()).setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
             }
         }
+    }
+
+    // Derive RecyclerView visibility from adapter data count (excluding deduplicated Material Files),
+    // never from ViewGroup.getChildCount(), so pinning apps wakes a previously GONE mFixRecyclerView.
+    private int countVisibleDockItems(View rv) {
+        if (rv == null) return 0;
+        try {
+            Object adapter = XposedHelpers.callMethod(rv, "getAdapter");
+            if (adapter == null) return 0;
+            try {
+                Object listObj = XposedHelpers.getObjectField(adapter, "mNavItemBeanList");
+                if (listObj instanceof List<?>) {
+                    int visible = 0;
+                    for (Object bean : (List<?>) listObj) {
+                        if (bean == null) continue;
+                        String pkg = (String) XposedHelpers.getObjectField(bean, "appPackage");
+                        if (!PKG_MATERIAL_FILES.equals(pkg)) visible++;
+                    }
+                    return visible;
+                }
+            } catch (Throwable ignored) {}
+            Object cnt = XposedHelpers.callMethod(adapter, "getItemCount");
+            return (cnt instanceof Integer) ? (Integer) cnt : 0;
+        } catch (Throwable ignored) {
+            return (rv instanceof ViewGroup) ? ((ViewGroup) rv).getChildCount() : 0;
+        }
+    }
+
+    private void syncDockRecyclerVisibility(Context ctx, View dock) {
+        if (!(dock instanceof LinearLayout)) return;
+        LinearLayout dg = (LinearLayout) dock;
+        View fixRv = null;
+        View commonRv = null;
+        try {
+            Object f = XposedHelpers.getObjectField(dock, "mFixRecyclerView");
+            if (f instanceof View) fixRv = (View) f;
+        } catch (Throwable ignored) {}
+        try {
+            Object c = XposedHelpers.getObjectField(dock, "mCommonRecyclerView");
+            if (c instanceof View) commonRv = (View) c;
+        } catch (Throwable ignored) {}
+
+        int visibleFix = countVisibleDockItems(fixRv);
+        int visibleCommon = countVisibleDockItems(commonRv);
+
+        for (int i = 0; i < dg.getChildCount(); i++) {
+            View ch = dg.getChildAt(i);
+            if (Boolean.TRUE.equals(ch.getTag(TAG_MACOS_DOCK_ITEM))) continue;
+            if (ch == fixRv || (fixRv == null && ch.getClass().getSimpleName().contains("RecyclerView"))) {
+                int cnt = (ch == fixRv) ? visibleFix : countVisibleDockItems(ch);
+                if (cnt > 0) {
+                    if (ch.getVisibility() != View.VISIBLE) ch.setVisibility(View.VISIBLE);
+                    ViewGroup.LayoutParams rlp = ch.getLayoutParams();
+                    if (rlp instanceof LinearLayout.LayoutParams) {
+                        LinearLayout.LayoutParams lrlp = (LinearLayout.LayoutParams) rlp;
+                        if (lrlp.width != ViewGroup.LayoutParams.WRAP_CONTENT
+                                || lrlp.height != ViewGroup.LayoutParams.MATCH_PARENT
+                                || lrlp.leftMargin != 0) {
+                            lrlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                            lrlp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                            lrlp.leftMargin = 0;
+                            lrlp.setMarginStart(0);
+                            ch.setLayoutParams(lrlp);
+                        }
+                    }
+                } else {
+                    if (ch.getVisibility() != View.GONE) ch.setVisibility(View.GONE);
+                }
+                if (i + 1 < dg.getChildCount()) {
+                    View nxt = dg.getChildAt(i + 1);
+                    if (nxt.getClass() == View.class && !Boolean.TRUE.equals(nxt.getTag(TAG_MACOS_DOCK_ITEM))) {
+                        int wantDiv = (cnt > 0 && visibleCommon > 0) ? View.VISIBLE : View.GONE;
+                        if (nxt.getVisibility() != wantDiv) nxt.setVisibility(wantDiv);
+                    }
+                }
+            } else if (ch instanceof FrameLayout && commonRv != null && isDescendant(ch, commonRv)) {
+                int wantCom = (visibleCommon > 0) ? View.VISIBLE : View.GONE;
+                if (ch.getVisibility() != wantCom) ch.setVisibility(wantCom);
+                if (visibleCommon > 0) {
+                    if (commonRv.getVisibility() != View.VISIBLE) commonRv.setVisibility(View.VISIBLE);
+                    ViewGroup.LayoutParams clp = ch.getLayoutParams();
+                    if (clp instanceof LinearLayout.LayoutParams) {
+                        LinearLayout.LayoutParams lclp = (LinearLayout.LayoutParams) clp;
+                        if (lclp.width != ViewGroup.LayoutParams.WRAP_CONTENT || lclp.weight != 0f) {
+                            lclp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                            lclp.weight = 0f;
+                            ch.setLayoutParams(lclp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean isDescendant(View parent, View target) {
+        if (parent == null || target == null) return false;
+        View cur = target;
+        while (cur != null) {
+            if (cur == parent) return true;
+            cur = (cur.getParent() instanceof View) ? (View) cur.getParent() : null;
+        }
+        return false;
     }
 
     private void applyDockHardwareBlur(Context ctx, View dock, boolean dark) {

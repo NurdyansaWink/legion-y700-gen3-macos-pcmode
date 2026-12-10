@@ -92,7 +92,7 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.1 / Bar v2.4.4";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.2 / Bar v2.4.4";
     private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String PREFS_NAME = "legion_macos_menubar";
