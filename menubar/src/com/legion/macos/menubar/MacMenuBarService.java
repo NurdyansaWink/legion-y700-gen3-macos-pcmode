@@ -92,7 +92,7 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.2";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.3";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
@@ -292,7 +292,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.2 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.3 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -999,7 +999,7 @@ public class MacMenuBarService extends AccessibilityService {
     // -------------------------------------------------------------------------
 
     private void toggleAppleMenu() {
-        LinearLayout menu = beginDropdownPopup("apple", 8, 248);
+        LinearLayout menu = beginDropdownPopup("apple", 8, 260);
         if (menu == null) return;
         addPopupItem(menu, "About This Legion", this::showAboutThisLegionDialog);
         addPopupDivider(menu);
@@ -1015,7 +1015,27 @@ public class MacMenuBarService extends AccessibilityService {
         addPopupItem(menu, "Mission Control", () -> performGlobalAction(GLOBAL_ACTION_RECENTS));
         addPopupDivider(menu);
         addPopupItem(menu, "Sleep / Lock Screen", () -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN));
+        addPopupItem(menu, "Matikan Mode PC (Mode Tablet)", this::exitPcModeToTablet);
         showDropdownPopup();
+    }
+
+    private void exitPcModeToTablet() {
+        if (!isRawPcModeOn()) return;
+        try {
+            // ZUI 17.5 PcModeManager$PcModeBroadcastReceiver invokes switchPcMode(LAUNCHER) natively.
+            Intent exitIntent = new Intent("com.zui.intent.action.SWITCH_PC_MODE");
+            exitIntent.setPackage("com.android.systemui");
+            sendBroadcast(exitIntent);
+            Log.i(TAG, "Sent com.zui.intent.action.SWITCH_PC_MODE to switch to Tablet Mode");
+            handler.postDelayed(() -> {
+                if (isRawPcModeOn()) {
+                    openSettings("com.zui.settings.PC_MODE_SETTINGS");
+                }
+            }, 1800);
+        } catch (Throwable t) {
+            Log.w(TAG, "exitPcModeToTablet err", t);
+            openSettings("com.zui.settings.PC_MODE_SETTINGS");
+        }
     }
 
     private void toggleFileMenu() {
@@ -1450,6 +1470,7 @@ public class MacMenuBarService extends AccessibilityService {
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Control Center", "Wi-Fi, Brightness, Volume, DPI", "control center wifi bluetooth volume brightness", this::toggleControlCenterPopover);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 360 dpi (Seimbang)", "Atur kepadatan PC Mode", "360 dpi skala", () -> setPreferredPcModeDpi(360));
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 340 dpi (Padat 13\")", "Atur kepadatan PC Mode", "340 dpi skala", () -> setPreferredPcModeDpi(340));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Matikan Mode PC (Mode Tablet)", "Beralih kembali ke antarmuka tablet ZUI", "tablet mode pc matikan keluar exit", this::exitPcModeToTablet);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Mode Portrait / Landscape", "Putar layar PC Mode", "portrait landscape rotasi putar", this::togglePortraitLandscape);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Dark / Light Mode", "Ganti tema sistem", "dark light tema mode", this::toggleDarkMode);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "About This Legion", "Spesifikasi perangkat keras", "about tentang legion spek", this::showAboutThisLegionDialog);
