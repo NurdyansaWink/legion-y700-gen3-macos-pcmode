@@ -28,7 +28,7 @@ if [[ -n "$SERIAL" ]]; then
 fi
 
 echo "======================================================================"
-echo " Lenovo Legion Tab Y700 Gen 3 (TB321FU) — macOS PC Mode Installer"
+echo " Lenovo Legion Tab Y700 Gen 3 (TB321FU): macOS PC Mode Installer"
 echo " WARNING (DWYOR): This installs a Magisk module, 3 systemless RROs,"
 echo " an Xposed/Vector hook (system, SystemUI, Material Files), and a"
 echo " Top Menu Bar companion with WRITE_SECURE_SETTINGS (Auto-DPI)."

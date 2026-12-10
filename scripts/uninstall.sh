@@ -24,8 +24,8 @@ fi
 
 "${ADB[@]}" get-state >/dev/null 2>&1 || { echo "[ERROR] No ADB device connected." >&2; exit 1; }
 
-echo "[1/4] Restoring stock ZUI display density (440 dpi)..."
-"${ADB[@]}" shell "su -c 'wm density 440; settings delete system legion_pc_mode_dpi 2>/dev/null || true'"
+echo "[1/4] Restoring stock ZUI display density (440 dpi) and stylus pill..."
+"${ADB[@]}" shell "su -c 'wm density 440; settings put secure pen_floating_all 1 2>/dev/null || true; settings delete system legion_pc_mode_dpi 2>/dev/null || true; settings delete system legion_hide_stylus_pill 2>/dev/null || true'"
 
 echo "[2/4] Disabling RRO overlays & removing Magisk module..."
 "${ADB[@]}" shell "su -c '
