@@ -26,7 +26,7 @@ BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 
 MODULE_VERSION = "v1.4.1"
-HOOK_VERSION = "v2.6.3"
+HOOK_VERSION = "v2.6.5"
 MENUBAR_VERSION = "v2.4.5"
 
 

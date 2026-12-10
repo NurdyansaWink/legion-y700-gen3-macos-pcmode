@@ -121,19 +121,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.3: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.6.5: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.3: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.6.5: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.3: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.6.5: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1193,38 +1193,42 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + " WorkNavBaseAdapter hook err: " + t);
         }
 
-        // Hook FixAdapter & CommonAdapter add/remove mutations so pinning an app immediately
-        // unhides mFixRecyclerView (avoids RecyclerView GONE -> childCount==0 deadlock).
+        // Hook FixAdapter, CommonAdapter, WorkNavLayout refresh callbacks, AND RecyclerView$Adapter.notify*
+        // so opening, closing, pinning, or unpinning ANY app immediately wakes mFixRecyclerView or
+        // mCommonRecyclerView's FrameLayout (preventing GONE deadlocks for WhatsApp/Facebook/Chrome).
+        final Runnable scheduleDockSync = () -> {
+            View dock = sWorkNavDock;
+            if (dock == null) return;
+            dock.post(() -> {
+                try {
+                    if (isPcMode(dock.getContext())) {
+                        syncDockRecyclerVisibility(dock.getContext(), dock);
+                        dock.requestLayout();
+                        applyCenterTranslation(dock.getContext(), dock);
+                    }
+                } catch (Throwable ignored) {}
+            });
+            dock.postDelayed(() -> {
+                try {
+                    if (isPcMode(dock.getContext())) {
+                        syncDockRecyclerVisibility(dock.getContext(), dock);
+                        applyCenterTranslation(dock.getContext(), dock);
+                    }
+                } catch (Throwable ignored) {}
+            }, 180);
+        };
+        XC_MethodHook dockMutationHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                scheduleDockSync.run();
+            }
+        };
         String[] dockAdapters = new String[] {
             "com.android.systemui.pcmode.nav.FixAdapter",
             "com.android.systemui.pcmode.nav.CommonAdapter",
             "com.android.systemui.pcmode.nav.WorkNavBaseAdapter"
         };
         String[] mutMethods = new String[] {"addItem", "addItem$1", "addShortcut", "removeItem", "onRemoveItem"};
-        XC_MethodHook dockMutationHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                View dock = sWorkNavDock;
-                if (dock == null) return;
-                dock.post(() -> {
-                    try {
-                        if (isPcMode(dock.getContext())) {
-                            syncDockRecyclerVisibility(dock.getContext(), dock);
-                            dock.requestLayout();
-                            applyCenterTranslation(dock.getContext(), dock);
-                        }
-                    } catch (Throwable ignored) {}
-                });
-                dock.postDelayed(() -> {
-                    try {
-                        if (isPcMode(dock.getContext())) {
-                            syncDockRecyclerVisibility(dock.getContext(), dock);
-                            applyCenterTranslation(dock.getContext(), dock);
-                        }
-                    } catch (Throwable ignored) {}
-                }, 180);
-            }
-        };
         for (String clsName : dockAdapters) {
             try {
                 Class<?> c = XposedHelpers.findClassIfExists(clsName, cl);
@@ -1233,6 +1237,41 @@ public class MainHook implements IXposedHookLoadPackage {
                     try { XposedBridge.hookAllMethods(c, m, dockMutationHook); } catch (Throwable ignored) {}
                 }
             } catch (Throwable ignored) {}
+        }
+        try {
+            Class<?> wn1 = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavLayout$1", cl);
+            if (wn1 != null) XposedBridge.hookAllMethods(wn1, "onItemNumChange", dockMutationHook);
+            Class<?> wn4 = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavLayout$4", cl);
+            if (wn4 != null) XposedBridge.hookAllMethods(wn4, "run", dockMutationHook);
+            Class<?> wn = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavLayout", cl);
+            if (wn != null) XposedBridge.hookAllMethods(wn, "appTransitionFinished", dockMutationHook);
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> baseAdapter = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavBaseAdapter", cl);
+            Class<?> rvAdapter = (baseAdapter != null) ? baseAdapter.getSuperclass() : null;
+            if (rvAdapter != null && rvAdapter != Object.class) {
+                XC_MethodHook notifyHook = new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        Object self = param.thisObject;
+                        if (self != null && self.getClass().getName().startsWith("com.android.systemui.pcmode.nav.")) {
+                            scheduleDockSync.run();
+                        }
+                    }
+                };
+                int hookedNotify = 0;
+                for (Method m : rvAdapter.getDeclaredMethods()) {
+                    if (m.getName().startsWith("notify") && !Modifier.isAbstract(m.getModifiers())) {
+                        try {
+                            XposedBridge.hookMethod(m, notifyHook);
+                            hookedNotify++;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                XposedBridge.log(TAG + ": Hooked " + hookedNotify + " RecyclerView$Adapter.notify* methods for Dock sync");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " RecyclerView$Adapter notify hook err: " + t);
         }
     }
 
@@ -1629,30 +1668,38 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // Derive RecyclerView visibility from adapter data count (excluding deduplicated Material Files),
-    // never from ViewGroup.getChildCount(), so pinning apps wakes a previously GONE mFixRecyclerView.
-    private int countVisibleDockItems(View rv) {
-        if (rv == null) return 0;
-        try {
-            Object adapter = XposedHelpers.callMethod(rv, "getAdapter");
-            if (adapter == null) return 0;
+    // Count non-deduplicated Dock items directly from WorkNavLayout's ArrayList / Adapter fields
+    // (R8 strips RecyclerView.getAdapter() in ZuiSystemUI, so never call rv.getAdapter() or rv.getChildCount()).
+    private int countVisibleDockBeans(Object listObj) {
+        if (!(listObj instanceof List<?>)) return -1;
+        int visible = 0;
+        for (Object bean : (List<?>) listObj) {
+            if (bean == null) continue;
             try {
-                Object listObj = XposedHelpers.getObjectField(adapter, "mNavItemBeanList");
-                if (listObj instanceof List<?>) {
-                    int visible = 0;
-                    for (Object bean : (List<?>) listObj) {
-                        if (bean == null) continue;
-                        String pkg = (String) XposedHelpers.getObjectField(bean, "appPackage");
-                        if (!PKG_MATERIAL_FILES.equals(pkg)) visible++;
-                    }
-                    return visible;
-                }
-            } catch (Throwable ignored) {}
-            Object cnt = XposedHelpers.callMethod(adapter, "getItemCount");
-            return (cnt instanceof Integer) ? (Integer) cnt : 0;
-        } catch (Throwable ignored) {
-            return (rv instanceof ViewGroup) ? ((ViewGroup) rv).getChildCount() : 0;
+                String pkg = (String) XposedHelpers.getObjectField(bean, "appPackage");
+                if (!PKG_MATERIAL_FILES.equals(pkg)) visible++;
+            } catch (Throwable ignored) {
+                visible++;
+            }
         }
+        return visible;
+    }
+
+    private int getDockSectionItemCount(View dock, String listField, String adapterField, View fallbackRv) {
+        try {
+            int n = countVisibleDockBeans(XposedHelpers.getObjectField(dock, listField));
+            if (n >= 0) return n;
+        } catch (Throwable ignored) {}
+        try {
+            Object adapter = XposedHelpers.getObjectField(dock, adapterField);
+            if (adapter != null) {
+                int n = countVisibleDockBeans(XposedHelpers.getObjectField(adapter, "mNavItemBeanList"));
+                if (n >= 0) return n;
+                Object cnt = XposedHelpers.callMethod(adapter, "getItemCount");
+                if (cnt instanceof Integer) return (Integer) cnt;
+            }
+        } catch (Throwable ignored) {}
+        return (fallbackRv instanceof ViewGroup) ? ((ViewGroup) fallbackRv).getChildCount() : 0;
     }
 
     private void syncDockRecyclerVisibility(Context ctx, View dock) {
@@ -1669,14 +1716,15 @@ public class MainHook implements IXposedHookLoadPackage {
             if (c instanceof View) commonRv = (View) c;
         } catch (Throwable ignored) {}
 
-        int visibleFix = countVisibleDockItems(fixRv);
-        int visibleCommon = countVisibleDockItems(commonRv);
+        // Exact ZuiSystemUI WorkNavLayout field names (note Lenovo's "LIst" capitalization on common list)
+        int visibleFix = getDockSectionItemCount(dock, "mFixNavItemIconBeanList", "mFixIconBeanAdapter", fixRv);
+        int visibleCommon = getDockSectionItemCount(dock, "mCommonNavItemIconBeanLIst", "mCommonAdapter", commonRv);
 
         for (int i = 0; i < dg.getChildCount(); i++) {
             View ch = dg.getChildAt(i);
             if (Boolean.TRUE.equals(ch.getTag(TAG_MACOS_DOCK_ITEM))) continue;
             if (ch == fixRv || (fixRv == null && ch.getClass().getSimpleName().contains("RecyclerView"))) {
-                int cnt = (ch == fixRv) ? visibleFix : countVisibleDockItems(ch);
+                int cnt = visibleFix;
                 if (cnt > 0) {
                     if (ch.getVisibility() != View.VISIBLE) ch.setVisibility(View.VISIBLE);
                     ViewGroup.LayoutParams rlp = ch.getLayoutParams();
@@ -1707,6 +1755,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (ch.getVisibility() != wantCom) ch.setVisibility(wantCom);
                 if (visibleCommon > 0) {
                     if (commonRv.getVisibility() != View.VISIBLE) commonRv.setVisibility(View.VISIBLE);
+                    ViewGroup.LayoutParams rlp = commonRv.getLayoutParams();
+                    if (rlp != null && (rlp.width != ViewGroup.LayoutParams.WRAP_CONTENT
+                            || rlp.height != ViewGroup.LayoutParams.MATCH_PARENT)) {
+                        rlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                        rlp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                        commonRv.setLayoutParams(rlp);
+                    }
                     ViewGroup.LayoutParams clp = ch.getLayoutParams();
                     if (clp instanceof LinearLayout.LayoutParams) {
                         LinearLayout.LayoutParams lclp = (LinearLayout.LayoutParams) clp;
