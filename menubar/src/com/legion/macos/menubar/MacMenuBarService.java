@@ -15,6 +15,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -91,7 +92,8 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.0 / Hook v2.6.0 / Bar v2.4.0";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.1";
+    private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
     public static final String ACTION_TOGGLE_NOTIF_CENTER = "com.legion.macos.menubar.ACTION_TOGGLE_NOTIF_CENTER";
@@ -272,8 +274,8 @@ public class MacMenuBarService extends AccessibilityService {
 
         try {
             getContentResolver().registerContentObserver(Settings.System.getUriFor("zui_pc_mode"), false, pcModeObserver);
-            getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY_PC_MODE_DPI), false, pcModeObserver);
-            getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY_HIDE_STYLUS_PILL), false, pcModeObserver);
+            getContentResolver().registerContentObserver(Settings.Secure.getUriFor(KEY_PC_MODE_DPI), false, pcModeObserver);
+            getContentResolver().registerContentObserver(Settings.Secure.getUriFor(KEY_HIDE_STYLUS_PILL), false, pcModeObserver);
             getContentResolver().registerContentObserver(Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION), false, pcModeObserver);
         } catch (Throwable t) {
             Log.w(TAG, "Observer err", t);
@@ -290,7 +292,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.0 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.1 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -305,17 +307,38 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    }
+
     private int getPreferredPcModeDpi() {
         try {
-            int v = Settings.System.getInt(getContentResolver(), KEY_PC_MODE_DPI, DEFAULT_PC_MODE_DPI);
-            if (v < 300 || v > 480) return DEFAULT_PC_MODE_DPI;
-            return v;
-        } catch (Throwable t) {
-            return DEFAULT_PC_MODE_DPI;
-        }
+            // Custom keys must live in Settings.Secure (Settings.System rejects non-AOSP keys on API 23+)
+            String sec = Settings.Secure.getString(getContentResolver(), KEY_PC_MODE_DPI);
+            if (sec != null && !sec.trim().isEmpty()) {
+                int v = Integer.parseInt(sec.trim());
+                if (v >= 300 && v <= 480) return v;
+            }
+        } catch (Throwable ignored) {}
+        int local = prefs().getInt(KEY_PC_MODE_DPI, -1);
+        if (local >= 300 && local <= 480) return local;
+        try {
+            int legacy = Settings.System.getInt(getContentResolver(), KEY_PC_MODE_DPI, DEFAULT_PC_MODE_DPI);
+            if (legacy >= 300 && legacy <= 480) return legacy;
+        } catch (Throwable ignored) {}
+        return DEFAULT_PC_MODE_DPI;
     }
 
     private boolean isHideStylusInPcMode() {
+        try {
+            String sec = Settings.Secure.getString(getContentResolver(), KEY_HIDE_STYLUS_PILL);
+            if (sec != null && !sec.trim().isEmpty()) {
+                return Integer.parseInt(sec.trim()) == 1;
+            }
+        } catch (Throwable ignored) {}
+        if (prefs().contains(KEY_HIDE_STYLUS_PILL)) {
+            return prefs().getBoolean(KEY_HIDE_STYLUS_PILL, true);
+        }
         try {
             return Settings.System.getInt(getContentResolver(), KEY_HIDE_STYLUS_PILL, 1) == 1;
         } catch (Throwable ignored) {
@@ -324,11 +347,14 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private void setHideStylusInPcMode(boolean hide) {
+        prefs().edit().putBoolean(KEY_HIDE_STYLUS_PILL, hide).apply();
         try {
-            Settings.System.putInt(getContentResolver(), KEY_HIDE_STYLUS_PILL, hide ? 1 : 0);
-            syncStylusPill(true);
-            Toast.makeText(this, hide ? "Tombol Stylus Disembunyikan (PC Mode)" : "Tombol Stylus Ditampilkan", Toast.LENGTH_SHORT).show();
-        } catch (Throwable ignored) {}
+            Settings.Secure.putInt(getContentResolver(), KEY_HIDE_STYLUS_PILL, hide ? 1 : 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "setHideStylusInPcMode secure put failed: " + t);
+        }
+        syncStylusPill(true);
+        Toast.makeText(this, hide ? "Tombol Stylus Disembunyikan (PC Mode)" : "Tombol Stylus Ditampilkan", Toast.LENGTH_SHORT).show();
     }
 
     private void syncStylusPill(boolean force) {
@@ -357,8 +383,14 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private void setPreferredPcModeDpi(int dpi) {
+        if (dpi < 300 || dpi > 480) return;
+        prefs().edit().putInt(KEY_PC_MODE_DPI, dpi).apply();
         try {
-            Settings.System.putInt(getContentResolver(), KEY_PC_MODE_DPI, dpi);
+            Settings.Secure.putInt(getContentResolver(), KEY_PC_MODE_DPI, dpi);
+        } catch (Throwable t) {
+            Log.w(TAG, "setPreferredPcModeDpi secure put failed: " + t);
+        }
+        try {
             syncPcModeDensity(true);
             Toast.makeText(this, "Skala PC Mode: " + dpi + " dpi", Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {

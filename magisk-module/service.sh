@@ -31,8 +31,10 @@ fi
 # 3. Ensure window blurs enabled and sync display density + stylus pill with PC Mode vs Tablet Mode
 settings put global disable_window_blurs 0 >/dev/null 2>&1
 PC_MODE=$(settings get system zui_pc_mode)
-PC_DPI=$(settings get system legion_pc_mode_dpi)
-HIDE_STYLUS=$(settings get system legion_hide_stylus_pill)
+PC_DPI=$(settings get secure legion_pc_mode_dpi)
+case "$PC_DPI" in ""|null) PC_DPI=$(settings get system legion_pc_mode_dpi) ;; esac
+HIDE_STYLUS=$(settings get secure legion_hide_stylus_pill)
+case "$HIDE_STYLUS" in ""|null) HIDE_STYLUS=$(settings get system legion_hide_stylus_pill) ;; esac
 case "$PC_DPI" in ""|null) PC_DPI=360 ;; esac
 case "$HIDE_STYLUS" in ""|null) HIDE_STYLUS=1 ;; esac
 if [ "$PC_MODE" = "1" ]; then

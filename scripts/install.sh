@@ -110,7 +110,8 @@ echo "[4/4] Granting companion permissions & setting default PC Mode scale (360 
 pm grant com.legion.macos.menubar android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true
 appops set com.legion.macos.menubar SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
 appops set com.legion.macos.menubar WRITE_SETTINGS allow 2>/dev/null || true
-settings put system legion_pc_mode_dpi 360
+CUR_DPI=\$(settings get secure legion_pc_mode_dpi)
+case \"\$CUR_DPI\" in \"\"|null) settings put secure legion_pc_mode_dpi 360 ;; esac
 SVC=com.legion.macos.menubar/com.legion.macos.menubar.MacMenuBarService
 CUR=\$(settings get secure enabled_accessibility_services)
 if [ \"\$CUR\" = \"null\" ] || [ -z \"\$CUR\" ]; then
