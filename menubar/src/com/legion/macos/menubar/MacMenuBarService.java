@@ -92,9 +92,10 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.2 / Bar v2.4.4";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.3 / Bar v2.4.5";
     private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
+    private static final String ACTION_ZUI_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
@@ -294,7 +295,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.4 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.5 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -1024,16 +1025,24 @@ public class MacMenuBarService extends AccessibilityService {
     private void exitPcModeToTablet() {
         if (!isRawPcModeOn()) return;
         try {
-            // ZUI 17.5 PcModeManager$PcModeBroadcastReceiver invokes switchPcMode(LAUNCHER) natively.
-            Intent exitIntent = new Intent("com.zui.intent.action.SWITCH_PC_MODE");
-            exitIntent.setPackage("com.android.systemui");
-            sendBroadcast(exitIntent);
-            Log.i(TAG, "Sent com.zui.intent.action.SWITCH_PC_MODE to switch to Tablet Mode");
+            // Route through ZuiMacOSHook inside SystemUI (invokes PcModeManager.switchPcMode(LAUNCHER)
+            // and self-heals zui_pc_mode split-brain if OVDesktopController was already in normal mode).
+            Intent hookExit = new Intent(ACTION_ZUI_EXIT_PC_MODE);
+            hookExit.setPackage("com.android.systemui");
+            sendBroadcast(hookExit);
+            Log.i(TAG, "Sent ACTION_EXIT_PC_MODE to switch to Tablet Mode");
             handler.postDelayed(() -> {
                 if (isRawPcModeOn()) {
-                    openSettings("com.zui.settings.PC_MODE_SETTINGS");
+                    Intent fallback = new Intent("com.zui.intent.action.SWITCH_PC_MODE");
+                    fallback.setPackage("com.android.systemui");
+                    sendBroadcast(fallback);
+                    handler.postDelayed(() -> {
+                        if (isRawPcModeOn()) {
+                            openSettings("com.zui.settings.PC_MODE_SETTINGS");
+                        }
+                    }, 1200);
                 }
-            }, 1800);
+            }, 900);
         } catch (Throwable t) {
             Log.w(TAG, "exitPcModeToTablet err", t);
             openSettings("com.zui.settings.PC_MODE_SETTINGS");

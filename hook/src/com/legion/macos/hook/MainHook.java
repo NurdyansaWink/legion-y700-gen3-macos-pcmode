@@ -88,6 +88,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "ZuiMacOSHook";
     private static final String ACTION_TOGGLE_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_TOGGLE_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
+    private static final String ACTION_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
     private static final int TAG_WINDOW_DONE = 0x5A4D0001;
@@ -120,19 +121,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.2: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.6.3: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.2: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.6.3: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.6.3: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1245,11 +1246,13 @@ public class MainHook implements IXposedHookLoadPackage {
             IntentFilter filter = new IntentFilter();
             filter.addAction(ACTION_TOGGLE_PC_QUICK_PANEL);
             filter.addAction(ACTION_TOGGLE_PC_NOTIF_PANEL);
+            filter.addAction(ACTION_EXIT_PC_MODE);
             BroadcastReceiver rx = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent intent) {
-                    if (intent == null || !isPcMode(appCtx)) return;
+                    if (intent == null) return;
                     final String act = intent.getAction();
+                    if (!ACTION_EXIT_PC_MODE.equals(act) && !isPcMode(appCtx)) return;
                     new Handler(Looper.getMainLooper()).post(() -> {
                         try {
                             Class<?> pcMgrCls = XposedHelpers.findClassIfExists(
@@ -1257,6 +1260,31 @@ public class MainHook implements IXposedHookLoadPackage {
                             if (pcMgrCls == null) return;
                             Object mgr = XposedHelpers.callStaticMethod(pcMgrCls, "getInstance");
                             if (mgr == null) return;
+
+                            if (ACTION_EXIT_PC_MODE.equals(act)) {
+                                try {
+                                    Class<?> entCls = XposedHelpers.findClassIfExists(
+                                            "com.android.systemui.pcmode.PcModeManager$PcModeEntrance", cl);
+                                    Object launcherEnt = (entCls != null)
+                                            ? XposedHelpers.getStaticObjectField(entCls, "LAUNCHER") : null;
+                                    if (launcherEnt != null) {
+                                        XposedHelpers.callMethod(mgr, "switchPcMode", launcherEnt);
+                                    }
+                                } catch (Throwable ignored) {}
+                                // Self-heal split-brain if OVDesktopController was already normal mode
+                                // while Settings.System.zui_pc_mode remained 1 (e.g. after SystemUI restart).
+                                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                                    try {
+                                        if (Settings.System.getInt(appCtx.getContentResolver(), "zui_pc_mode", 0) == 1) {
+                                            Settings.System.putInt(appCtx.getContentResolver(), "zui_pc_mode", 0);
+                                            XposedBridge.log(TAG + ": Recovered split-brain zui_pc_mode -> 0");
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }, 600);
+                                XposedBridge.log(TAG + ": Executed native exit PC Mode to Tablet Mode");
+                                return;
+                            }
+
                             Object infosObj = XposedHelpers.getObjectField(mgr, "mNavFmInfos");
                             if (!(infosObj instanceof SparseArray<?>)) return;
                             SparseArray<?> infos = (SparseArray<?>) infosObj;
