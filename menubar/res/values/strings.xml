@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">macOS Menu Bar</string>
+    <string name="service_desc">Menampilkan Top Menu Bar ala macOS saat ZUI Mode PC aktif (Finder Material Files &amp; kontrol rotasi).</string>
+</resources>
