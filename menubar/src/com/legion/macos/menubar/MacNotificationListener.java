@@ -1,5 +1,6 @@
 package com.legion.macos.menubar;
 
+import android.app.ActivityOptions;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.content.Context;
@@ -7,7 +8,10 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
@@ -31,11 +35,12 @@ public class MacNotificationListener extends NotificationListenerService {
         public final String body;
         public final long postTime;
         public final boolean clearable;
+        public final boolean autoCancel;
         public final Drawable icon;
         public final PendingIntent contentIntent;
 
         NotifItem(String key, String pkg, String appName, String title, String body,
-                  long postTime, boolean clearable, Drawable icon, PendingIntent contentIntent) {
+                  long postTime, boolean clearable, boolean autoCancel, Drawable icon, PendingIntent contentIntent) {
             this.key = key;
             this.pkg = pkg;
             this.appName = appName;
@@ -43,6 +48,7 @@ public class MacNotificationListener extends NotificationListenerService {
             this.body = body;
             this.postTime = postTime;
             this.clearable = clearable;
+            this.autoCancel = autoCancel;
             this.icon = icon;
             this.contentIntent = contentIntent;
         }
@@ -104,22 +110,54 @@ public class MacNotificationListener extends NotificationListenerService {
         if (cb != null) cb.onNotificationsChangedUi();
     }
 
+    private static Bundle makeBalAllowedOptions() {
+        ActivityOptions opts = ActivityOptions.makeBasic();
+        if (Build.VERSION.SDK_INT >= 34) {
+            // Android 14–16 requires explicit sender opt-in on PendingIntent.send() so ActivityTaskManager
+            // grants BAL_ALLOW_NON_APP_VISIBLE_WINDOW instead of blocking with MODE_BACKGROUND_ACTIVITY_START_SYSTEM_DEFINED.
+            int allowMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED;
+            try {
+                allowMode = ActivityOptions.class
+                        .getField("MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS")
+                        .getInt(null);
+            } catch (Throwable ignored) {}
+            try {
+                opts.setPendingIntentBackgroundActivityStartMode(allowMode);
+            } catch (Throwable t) {
+                opts.setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            }
+        }
+        return opts.toBundle();
+    }
+
     public static void openNotification(Context ctx, NotifItem item) {
         if (item == null) return;
-        try {
-            if (item.contentIntent != null) {
-                item.contentIntent.send();
-                if (item.clearable) dismissKey(item.key);
-                return;
+        boolean launched = false;
+        if (item.contentIntent != null) {
+            try {
+                item.contentIntent.send(ctx, 0, null, null, null, null, makeBalAllowedOptions());
+                launched = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "contentIntent.send failed for " + item.pkg + ": " + t);
             }
-        } catch (Throwable ignored) {}
-        try {
-            Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(item.pkg);
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(launch);
+        }
+        if (!launched) {
+            try {
+                Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(item.pkg);
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    ctx.startActivity(launch);
+                    launched = true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "fallback launch failed for " + item.pkg + ": " + t);
             }
-        } catch (Throwable ignored) {}
+        }
+        if (launched && item.autoCancel && item.clearable) {
+            final String keyToDismiss = item.key;
+            new Handler(Looper.getMainLooper()).postDelayed(() -> dismissKey(keyToDismiss), 250);
+        }
     }
 
     @Override
@@ -220,6 +258,7 @@ public class MacNotificationListener extends NotificationListenerService {
 
         if (title.isEmpty()) title = appName;
         boolean clearable = sbn.isClearable() && (n.flags & Notification.FLAG_ONGOING_EVENT) == 0;
-        return new NotifItem(sbn.getKey(), pkg, appName, title, body, sbn.getPostTime(), clearable, icon, n.contentIntent);
+        boolean autoCancel = (n.flags & Notification.FLAG_AUTO_CANCEL) != 0;
+        return new NotifItem(sbn.getKey(), pkg, appName, title, body, sbn.getPostTime(), clearable, autoCancel, icon, n.contentIntent);
     }
 }

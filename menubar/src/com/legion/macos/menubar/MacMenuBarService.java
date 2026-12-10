@@ -92,7 +92,7 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.1";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.2";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
@@ -292,7 +292,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.1 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.2 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -2105,8 +2105,8 @@ public class MacMenuBarService extends AccessibilityService {
         card.addView(btnX);
 
         card.setOnClickListener(v -> {
-            dismissNotificationBanner();
             MacNotificationListener.openNotification(this, item);
+            dismissNotificationBanner();
         });
 
         int yPx = (barParams != null ? barParams.height : dp(28)) + dp(10);
@@ -2337,8 +2337,8 @@ public class MacMenuBarService extends AccessibilityService {
             }
 
             card.setOnClickListener(v -> {
-                dismissPopup();
                 MacNotificationListener.openNotification(this, n);
+                dismissPopup();
             });
 
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
