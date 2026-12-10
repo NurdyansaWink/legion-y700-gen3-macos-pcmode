@@ -1,0 +1,4 @@
+# Enable native Snapdragon 8 Gen 3 / SurfaceFlinger GPU background blur
+# for macOS Frosted Glass Vibrancy on Top Menu Bar, Popovers, and Floating Dock.
+ro.surface_flinger.supports_background_blur=1
+persist.sys.sf.disable_blurs=0

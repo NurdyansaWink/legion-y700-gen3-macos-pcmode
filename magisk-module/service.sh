@@ -27,20 +27,28 @@ if pm path com.legion.macos.menubar >/dev/null 2>&1; then
     settings put secure accessibility_enabled 1
 fi
 
-# 3. Sync display density cleanly with current PC Mode vs Tablet Mode
+# 3. Ensure window blurs enabled and sync display density + stylus pill with PC Mode vs Tablet Mode
+settings put global disable_window_blurs 0 >/dev/null 2>&1
 PC_MODE=$(settings get system zui_pc_mode)
 PC_DPI=$(settings get system legion_pc_mode_dpi)
+HIDE_STYLUS=$(settings get system legion_hide_stylus_pill)
 case "$PC_DPI" in ""|null) PC_DPI=360 ;; esac
+case "$HIDE_STYLUS" in ""|null) HIDE_STYLUS=1 ;; esac
 if [ "$PC_MODE" = "1" ]; then
     wm density "$PC_DPI" >/dev/null 2>&1
+    if [ "$HIDE_STYLUS" = "1" ]; then
+        settings put secure pen_floating_all 0 >/dev/null 2>&1
+    fi
 else
     wm density 440 >/dev/null 2>&1
+    settings put secure pen_floating_all 1 >/dev/null 2>&1
 fi
 
 # 4. Safe-Mode Boot Guard: if SystemUI fails to stay up 15s later, restore 440dpi and self-disable
 sleep 15
 if ! pidof com.android.systemui >/dev/null 2>&1; then
     wm density 440 >/dev/null 2>&1
+    settings put secure pen_floating_all 1 >/dev/null 2>&1
     cmd overlay disable --user 0 com.legion.macos.systemui.overlay >/dev/null 2>&1
     cmd overlay disable --user 0 com.legion.macos.cursor.overlay >/dev/null 2>&1
     cmd overlay disable --user 0 com.legion.macos.materialfiles.overlay >/dev/null 2>&1
