@@ -25,6 +25,7 @@ if pm path com.legion.macos.menubar >/dev/null 2>&1; then
         settings put secure enabled_accessibility_services "$CUR:$SVC"
     fi
     settings put secure accessibility_enabled 1
+    cmd notification allow_listener com.legion.macos.menubar/com.legion.macos.menubar.MacNotificationListener 0 >/dev/null 2>&1
 fi
 
 # 3. Ensure window blurs enabled and sync display density + stylus pill with PC Mode vs Tablet Mode
