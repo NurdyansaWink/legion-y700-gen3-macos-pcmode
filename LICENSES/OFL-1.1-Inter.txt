@@ -1,0 +1,7 @@
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://scripts.sil.org/OFL
+
+18 Inter TrueType weights bundled under magisk-module/system/fonts/ are
+redistributed unmodified under the terms of SIL OFL 1.1.

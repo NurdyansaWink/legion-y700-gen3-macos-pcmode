@@ -1,0 +1,11 @@
+build/
+dist/
+*.keystore
+*.jks
+*.idsig
+*.apk
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
+docs/screenshots/raw_*.png
