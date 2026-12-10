@@ -1,34 +1,47 @@
 package com.legion.macos.menubar;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.ActivityManager;
 import android.app.KeyguardManager;
+import android.app.UiModeManager;
 import android.app.WallpaperManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.IInterface;
@@ -36,10 +49,15 @@ import android.os.Looper;
 import android.os.Parcel;
 import android.os.StrictMode;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
@@ -48,33 +66,52 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
+    private static final String SUITE_VERSION = "v1.3.0 / Hook v2.4.0 / Bar v2.2.0";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String CLS_MATERIAL_FILES = "me.zhanghai.android.files.filelist.FileListActivity";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
     private static final String KEY_PC_MODE_DPI = "legion_pc_mode_dpi";
+    private static final String KEY_HIDE_STYLUS_PILL = "legion_hide_stylus_pill";
     private static final int DEFAULT_PC_MODE_DPI = 360;
     private static final int TABLET_BASELINE_DPI = 440;
+    private static final int TX_SET_FORCED_DISPLAY_DENSITY_FOR_USER = 12; // Verified from TB321FU ZUI 17.5 framework.jar classes4.dex
+
     private volatile int lastAppliedDpi = -1;
+    private volatile int lastStylusState = -1;
 
     private WindowManager wm;
     private LinearLayout barRoot;
     private WindowManager.LayoutParams barParams;
-    private LinearLayout popupMenu;
-    private WindowManager.LayoutParams popupParams;
-    private String activePopupTag = null;
 
+    private View activeOverlayView;
+    private WindowManager.LayoutParams activeOverlayParams;
+    private String activePopupTag = null;
+    private boolean isOverlayAttached = false;
+
+    private AppleLogoView appleLogoView;
+    private SpotlightIconView spotlightIconView;
+    private ControlCenterIconView controlCenterIconView;
     private TextView tvAppName;
     private TextView tvMenuFile;
     private TextView tvMenuView;
@@ -84,13 +121,28 @@ public class MacMenuBarService extends AccessibilityService {
     private BatteryPillView batteryView;
     private WifiIconView wifiView;
     private RotateIconView rotateView;
-    private boolean isCompactPortrait = false;
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean isCompactPortrait = false;
     private boolean isBarAttached = false;
-    private boolean isPopupAttached = false;
     private boolean darkWallpaper = true;
     private String currentAppName = "Finder";
+    private final List<AppEntry> cachedApps = new ArrayList<>();
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private static class AppEntry {
+        final String label;
+        final String labelLower;
+        final String pkg;
+        final Drawable icon;
+
+        AppEntry(String label, String pkg, Drawable icon) {
+            this.label = label;
+            this.labelLower = label.toLowerCase(Locale.US);
+            this.pkg = pkg;
+            this.icon = icon;
+        }
+    }
 
     private final BroadcastReceiver sysReceiver = new BroadcastReceiver() {
         @Override
@@ -118,6 +170,7 @@ public class MacMenuBarService extends AccessibilityService {
         @Override
         public void onChange(boolean selfChange) {
             syncPcModeDensity(false);
+            syncStylusPill(false);
             refreshPcModeVisibility();
             updateRotateIndicator();
         }
@@ -127,6 +180,7 @@ public class MacMenuBarService extends AccessibilityService {
         @Override
         public void run() {
             syncPcModeDensity(false);
+            syncStylusPill(false);
             refreshPcModeVisibility();
             refreshActiveAppFromWindows(null);
             updateClock();
@@ -140,16 +194,25 @@ public class MacMenuBarService extends AccessibilityService {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
+    private boolean isDarkTheme() {
+        try {
+            int ui = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            return ui == Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        // Allow file:// directory intents when opening specific folders in Material Files
         try {
             StrictMode.setVmPolicy(new StrictMode.VmPolicy.Builder().build());
         } catch (Throwable ignored) {}
 
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         buildBarUi();
+        applyBarTheme();
 
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_TIME_TICK);
@@ -165,12 +228,14 @@ public class MacMenuBarService extends AccessibilityService {
         try {
             getContentResolver().registerContentObserver(Settings.System.getUriFor("zui_pc_mode"), false, pcModeObserver);
             getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY_PC_MODE_DPI), false, pcModeObserver);
+            getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY_HIDE_STYLUS_PILL), false, pcModeObserver);
             getContentResolver().registerContentObserver(Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION), false, pcModeObserver);
         } catch (Throwable t) {
             Log.w(TAG, "Observer err", t);
         }
 
         syncPcModeDensity(true);
+        syncStylusPill(true);
         refreshPcModeVisibility();
         applyResponsiveLayout();
         updateClock();
@@ -178,9 +243,14 @@ public class MacMenuBarService extends AccessibilityService {
         updateRotateIndicator();
         Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (bat != null) sysReceiver.onReceive(this, bat);
+        preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.1.1 connected (Auto-DPI PC Mode active)");
+        Log.i(TAG, "MacMenuBarService v2.2.0 connected (Blur + Spotlight + Control Center + Auto-DPI)");
     }
+
+    // -------------------------------------------------------------------------
+    // System State & Auto-DPI / Auto-Stylus Sync
+    // -------------------------------------------------------------------------
 
     private boolean isRawPcModeOn() {
         try {
@@ -198,6 +268,35 @@ public class MacMenuBarService extends AccessibilityService {
         } catch (Throwable t) {
             return DEFAULT_PC_MODE_DPI;
         }
+    }
+
+    private boolean isHideStylusInPcMode() {
+        try {
+            return Settings.System.getInt(getContentResolver(), KEY_HIDE_STYLUS_PILL, 1) == 1;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void setHideStylusInPcMode(boolean hide) {
+        try {
+            Settings.System.putInt(getContentResolver(), KEY_HIDE_STYLUS_PILL, hide ? 1 : 0);
+            syncStylusPill(true);
+            Toast.makeText(this, hide ? "Tombol Stylus Disembunyikan (PC Mode)" : "Tombol Stylus Ditampilkan", Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {}
+    }
+
+    private void syncStylusPill(boolean force) {
+        try {
+            boolean pc = isRawPcModeOn();
+            int want = (pc && isHideStylusInPcMode()) ? 0 : 1;
+            int actual = Settings.Secure.getInt(getContentResolver(), "pen_floating_all", 1);
+            if (!force && want == lastStylusState && actual == want) return;
+            if (actual != want) {
+                Settings.Secure.putInt(getContentResolver(), "pen_floating_all", want);
+            }
+            lastStylusState = want;
+        } catch (Throwable ignored) {}
     }
 
     private int getCurrentForcedDensity() {
@@ -239,25 +338,20 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private static final int TX_SET_FORCED_DISPLAY_DENSITY_FOR_USER = 12; // Verified from TB321FU ZUI 17.5 framework.jar classes4.dex
-
     private void applyDisplayDensity(int targetDpi) {
         Parcel data = null;
         Parcel reply = null;
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
             Object iwm = wmg.getMethod("getWindowManagerService").invoke(null);
-            if (!(iwm instanceof IInterface)) {
-                Log.w(TAG, "WindowManagerService not IInterface: " + iwm);
-                return;
-            }
+            if (!(iwm instanceof IInterface)) return;
             IBinder binder = ((IInterface) iwm).asBinder();
             data = Parcel.obtain();
             reply = Parcel.obtain();
             data.writeInterfaceToken("android.view.IWindowManager");
-            data.writeInt(0);          // displayId = DEFAULT_DISPLAY
-            data.writeInt(targetDpi);  // density
-            data.writeInt(0);          // userId = 0
+            data.writeInt(0);
+            data.writeInt(targetDpi);
+            data.writeInt(0);
             binder.transact(TX_SET_FORCED_DISPLAY_DENSITY_FOR_USER, data, reply, 0);
             reply.readException();
             lastAppliedDpi = targetDpi;
@@ -294,6 +388,46 @@ public class MacMenuBarService extends AccessibilityService {
             return cfg.orientation == Configuration.ORIENTATION_PORTRAIT || cfg.screenHeightDp > cfg.screenWidthDp;
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    private boolean isWifiConnected() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            Network net = cm.getActiveNetwork();
+            if (net != null) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isBluetoothEnabled() {
+        try {
+            BluetoothManager bm = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
+            BluetoothAdapter ba = (bm != null) ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();
+            return ba != null && ba.isEnabled();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void toggleDarkMode() {
+        try {
+            boolean nextDark = !isDarkTheme();
+            UiModeManager umm = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+            if (umm != null) {
+                umm.setNightMode(nextDark ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            boolean nextDark = !isDarkTheme();
+            Settings.Secure.putInt(getContentResolver(), "ui_night_mode", nextDark ? 2 : 1);
+            Toast.makeText(this, nextDark ? "Dark Mode" : "Light Mode", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            openSettings(Settings.ACTION_DISPLAY_SETTINGS);
         }
     }
 
@@ -374,27 +508,26 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Top Menu Bar UI (Adaptive Light & Dark Frosted Glass)
+    // -------------------------------------------------------------------------
+
     private void buildBarUi() {
         barRoot = new LinearLayout(this);
         barRoot.setOrientation(LinearLayout.HORIZONTAL);
         barRoot.setGravity(Gravity.CENTER_VERTICAL);
         barRoot.setPadding(dp(12), 0, dp(12), 0);
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#D916161C"));
-        barRoot.setBackground(bg);
-
-        // Left group: Apple logo + Active App Name + macOS Menu Items
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
 
-        AppleLogoView appleLogo = new AppleLogoView(this);
+        appleLogoView = new AppleLogoView(this);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(26), dp(22));
         logoLp.rightMargin = dp(6);
-        appleLogo.setLayoutParams(logoLp);
-        appleLogo.setOnClickListener(v -> toggleAppleMenu());
-        left.addView(appleLogo);
+        appleLogoView.setLayoutParams(logoLp);
+        appleLogoView.setOnClickListener(v -> toggleAppleMenu());
+        left.addView(appleLogoView);
 
         tvAppName = makeMenuText("Finder", true);
         tvAppName.setSingleLine(true);
@@ -416,17 +549,16 @@ public class MacMenuBarService extends AccessibilityService {
 
         barRoot.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-        // Right group: Spotlight + Quick Rotate + Control Center + Wi-Fi + Battery + Clock
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.HORIZONTAL);
         right.setGravity(Gravity.CENTER_VERTICAL);
 
-        SpotlightIconView spotIcon = new SpotlightIconView(this);
+        spotlightIconView = new SpotlightIconView(this);
         LinearLayout.LayoutParams spotLp = new LinearLayout.LayoutParams(dp(22), dp(19));
         spotLp.rightMargin = dp(8);
-        spotIcon.setLayoutParams(spotLp);
-        spotIcon.setOnClickListener(v -> openLaunchpad());
-        right.addView(spotIcon);
+        spotlightIconView.setLayoutParams(spotLp);
+        spotlightIconView.setOnClickListener(v -> toggleSpotlightModal());
+        right.addView(spotlightIconView);
 
         rotateView = new RotateIconView(this);
         LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(dp(22), dp(19));
@@ -435,22 +567,21 @@ public class MacMenuBarService extends AccessibilityService {
         rotateView.setOnClickListener(v -> togglePortraitLandscape());
         right.addView(rotateView);
 
-        ControlCenterIconView ccIcon = new ControlCenterIconView(this);
+        controlCenterIconView = new ControlCenterIconView(this);
         LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(dp(22), dp(19));
         ccLp.rightMargin = dp(8);
-        ccIcon.setLayoutParams(ccLp);
-        ccIcon.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS));
-        right.addView(ccIcon);
+        controlCenterIconView.setLayoutParams(ccLp);
+        controlCenterIconView.setOnClickListener(v -> toggleControlCenterPopover());
+        right.addView(controlCenterIconView);
 
         wifiView = new WifiIconView(this);
         LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(dp(20), dp(17));
         wifiLp.rightMargin = dp(8);
         wifiView.setLayoutParams(wifiLp);
-        wifiView.setOnClickListener(v -> openSettings("android.settings.WIFI_SETTINGS"));
+        wifiView.setOnClickListener(v -> toggleControlCenterPopover());
         right.addView(wifiView);
 
         tvBatteryPct = new TextView(this);
-        tvBatteryPct.setTextColor(Color.parseColor("#E6FFFFFF"));
         tvBatteryPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tvBatteryPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         LinearLayout.LayoutParams bpLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -461,10 +592,10 @@ public class MacMenuBarService extends AccessibilityService {
         LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(dp(24), dp(14));
         batLp.rightMargin = dp(10);
         batteryView.setLayoutParams(batLp);
+        batteryView.setOnClickListener(v -> toggleControlCenterPopover());
         right.addView(batteryView);
 
         tvClock = new TextView(this);
-        tvClock.setTextColor(Color.parseColor("#F5FFFFFF"));
         tvClock.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvClock.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         tvClock.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS));
@@ -478,7 +609,7 @@ public class MacMenuBarService extends AccessibilityService {
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         barParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
-                dp(26),
+                dp(28),
                 type,
                 flags,
                 PixelFormat.TRANSLUCENT);
@@ -487,170 +618,980 @@ public class MacMenuBarService extends AccessibilityService {
         barParams.y = 0;
     }
 
+    private void applyBarTheme() {
+        boolean dark = isDarkTheme();
+        int barFill = Color.parseColor(dark ? "#CC16171D" : "#DDF3F4F8");
+        int border = Color.parseColor(dark ? "#1EFFFFFF" : "#18000000");
+        GradientDrawable borderLayer = new GradientDrawable();
+        borderLayer.setColor(border);
+        GradientDrawable fillLayer = new GradientDrawable();
+        fillLayer.setColor(barFill);
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{borderLayer, fillLayer});
+        ld.setLayerInset(1, 0, 0, 0, Math.max(1, dp(0.8f)));
+        if (barRoot != null) barRoot.setBackground(ld);
+
+        int fgPrimary = Color.parseColor(dark ? "#FFFFFFFF" : "#FF16161A");
+        int fgSecondary = Color.parseColor(dark ? "#E0FFFFFF" : "#D816161A");
+        if (tvAppName != null) tvAppName.setTextColor(fgPrimary);
+        if (tvMenuFile != null) tvMenuFile.setTextColor(fgSecondary);
+        if (tvMenuView != null) tvMenuView.setTextColor(fgSecondary);
+        if (tvMenuWindow != null) tvMenuWindow.setTextColor(fgSecondary);
+        if (tvBatteryPct != null) tvBatteryPct.setTextColor(fgSecondary);
+        if (tvClock != null) tvClock.setTextColor(fgPrimary);
+        if (appleLogoView != null) appleLogoView.setDark(dark);
+        if (spotlightIconView != null) spotlightIconView.setDark(dark);
+        if (rotateView != null) rotateView.setDark(dark);
+        if (controlCenterIconView != null) controlCenterIconView.setDark(dark);
+        if (wifiView != null) wifiView.setDark(dark);
+        if (batteryView != null) batteryView.setDark(dark);
+    }
+
     private TextView makeMenuText(String label, boolean bold) {
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.parseColor(bold ? "#FFFFFFFF" : "#DEFFFFFF"));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
-        tv.setTypeface(Typeface.create(bold ? "sans-serif-medium" : "sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
+        tv.setTypeface(Typeface.create(bold ? "sans-serif" : "sans-serif-medium", bold ? Typeface.BOLD : Typeface.NORMAL));
         tv.setPadding(dp(8), dp(2), dp(8), dp(2));
         tv.setGravity(Gravity.CENTER_VERTICAL);
         return tv;
     }
 
-    private boolean beginPopup(String tag, int xDp, int widthDp) {
-        if (isPopupAttached) {
-            boolean same = tag.equals(activePopupTag);
-            dismissPopup();
-            if (same) return false;
-        }
-        activePopupTag = tag;
-        popupMenu = new LinearLayout(this);
-        popupMenu.setOrientation(LinearLayout.VERTICAL);
-        popupMenu.setPadding(dp(5), dp(5), dp(5), dp(5));
-
-        GradientDrawable card = new GradientDrawable();
-        card.setColor(Color.parseColor("#F2202026"));
-        card.setCornerRadius(dp(11));
-        card.setStroke(dp(1), Color.parseColor("#3DFFFFFF"));
-        popupMenu.setBackground(card);
-        popupMenu.setElevation(dp(12));
-
-        popupParams = new WindowManager.LayoutParams(
-                dp(widthDp),
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
-                PixelFormat.TRANSLUCENT);
-        popupParams.gravity = Gravity.TOP | Gravity.START;
-        popupParams.x = dp(xDp);
-        popupParams.y = dp(30);
-        return true;
+    private GradientDrawable makeGlassPanelDrawable(float radiusDp) {
+        boolean dark = isDarkTheme();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(dark ? "#EB1D1F26" : "#F2F6F7FB"));
+        bg.setCornerRadius(dp(radiusDp));
+        bg.setStroke(Math.max(1, dp(1)), Color.parseColor(dark ? "#36FFFFFF" : "#22000000"));
+        return bg;
     }
 
-    private void showPopup() {
-        popupMenu.setOnTouchListener((v, ev) -> {
+    private GradientDrawable makeSubCardDrawable(float radiusDp, boolean active) {
+        boolean dark = isDarkTheme();
+        GradientDrawable bg = new GradientDrawable();
+        if (active) {
+            bg.setColor(Color.parseColor("#FF0A84FF"));
+        } else {
+            bg.setColor(Color.parseColor(dark ? "#1AFFFFFF" : "#12000000"));
+        }
+        bg.setCornerRadius(dp(radiusDp));
+        bg.setStroke(Math.max(1, dp(0.7f)), Color.parseColor(dark ? "#1EFFFFFF" : "#14000000"));
+        return bg;
+    }
+
+    private void enableModalBlur(WindowManager.LayoutParams lp, int blurRadiusPx, float dimAmount) {
+        lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+        lp.dimAmount = dimAmount;
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                lp.setBlurBehindRadius(blurRadiusPx);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic Overlay / Popup Lifecycle
+    // -------------------------------------------------------------------------
+
+    private LinearLayout beginDropdownPopup(String tag, int xDp, int widthDp) {
+        if (isOverlayAttached && tag.equals(activePopupTag)) {
+            dismissPopup();
+            return null;
+        }
+        dismissPopup();
+        activePopupTag = tag;
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(6), dp(6), dp(6), dp(6));
+        panel.setBackground(makeGlassPanelDrawable(12));
+        panel.setElevation(dp(14));
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(widthDp),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.x = dp(xDp);
+        lp.y = (barParams != null ? barParams.height : dp(28)) + dp(4);
+
+        panel.setOnTouchListener((v, ev) -> {
             if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
                 dismissPopup();
                 return true;
             }
             return false;
         });
+
+        activeOverlayView = panel;
+        activeOverlayParams = lp;
+        return panel;
+    }
+
+    private void attachOverlay(View view, WindowManager.LayoutParams lp, String tag) {
+        activeOverlayView = view;
+        activeOverlayParams = lp;
+        activePopupTag = tag;
         try {
-            wm.addView(popupMenu, popupParams);
-            isPopupAttached = true;
+            wm.addView(view, lp);
+            isOverlayAttached = true;
         } catch (Throwable t) {
-            Log.e(TAG, "popup failed", t);
-            activePopupTag = null;
+            Log.e(TAG, "overlay addView failed (" + tag + ")", t);
         }
     }
 
+    private void showDropdownPopup() {
+        if (activeOverlayView != null && activeOverlayParams != null) {
+            attachOverlay(activeOverlayView, activeOverlayParams, activePopupTag);
+        }
+    }
+
+    private void dismissPopup() {
+        if (isOverlayAttached && activeOverlayView != null) {
+            try { wm.removeView(activeOverlayView); } catch (Throwable ignored) {}
+            isOverlayAttached = false;
+        }
+        activeOverlayView = null;
+        activeOverlayParams = null;
+        activePopupTag = null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Dropdown Menus (Apple, File, View, Window)
+    // -------------------------------------------------------------------------
+
     private void toggleAppleMenu() {
-        if (!beginPopup("apple", 10, 245)) return;
-        addPopupItem("Tentang Legion Mac (TB321FU)", () ->
-                Toast.makeText(this, "Legion Tab Y700 Gen 3 • ZUI 17.5 macOS v2.0", Toast.LENGTH_SHORT).show());
-        addPopupDivider();
-        addPopupItem("System Settings...", () -> openSettings(Settings.ACTION_SETTINGS));
-        addPopupItem("Finder (Material Files)", () -> openFinder(null));
-        addPopupItem("Launchpad (Semua Aplikasi)", this::openLaunchpad);
-        addPopupItem("Terminal (Termux)", () -> launchPackage("com.termux"));
-        addPopupDivider();
-        addPopupItem(isPortraitNow() ? "Putar ke Landscape" : "Putar ke Portrait", this::togglePortraitLandscape);
-        addPopupItem(isAutoRotateOn() ? "Auto-Rotate: Aktif (Matikan)" : "Auto-Rotate: Mati (Aktifkan)", this::toggleAutoRotate);
-        addPopupItem(darkWallpaper ? "Wallpaper: Sonoma Light" : "Wallpaper: Sonoma Dark", () -> applyWallpaper(!darkWallpaper));
-        addPopupItem("Control Center", () -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS));
-        addPopupDivider();
-        addPopupItem("Kunci Layar", () -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN));
-        showPopup();
+        LinearLayout menu = beginDropdownPopup("apple", 8, 248);
+        if (menu == null) return;
+        addPopupItem(menu, "About This Legion", this::showAboutThisLegionDialog);
+        addPopupDivider(menu);
+        addPopupItem(menu, "System Settings...", () -> openSettings(Settings.ACTION_SETTINGS));
+        addPopupItem(menu, "App Store (Play Store)", () -> launchPackage("com.android.vending"));
+        addPopupDivider(menu);
+        addPopupItem(menu, "Finder (Material Files)", () -> openFinder(null));
+        addPopupItem(menu, "Spotlight Search...", this::toggleSpotlightModal);
+        addPopupItem(menu, "Launchpad (Semua Aplikasi)", this::openLaunchpad);
+        addPopupItem(menu, "Terminal (Termux)", () -> launchPackage("com.termux"));
+        addPopupDivider(menu);
+        addPopupItem(menu, "Control Center...", this::toggleControlCenterPopover);
+        addPopupItem(menu, "Mission Control", () -> performGlobalAction(GLOBAL_ACTION_RECENTS));
+        addPopupDivider(menu);
+        addPopupItem(menu, "Sleep / Lock Screen", () -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN));
+        showDropdownPopup();
     }
 
     private void toggleFileMenu() {
-        if (!beginPopup("file", 96, 235)) return;
-        addPopupItem("Buka Finder (Material Files)", () -> openFinder(null));
-        addPopupDivider();
-        addPopupItem("Folder Download", () -> openFinder("/storage/emulated/0/Download"));
-        addPopupItem("Folder Documents", () -> openFinder("/storage/emulated/0/Documents"));
-        addPopupItem("Folder Pictures", () -> openFinder("/storage/emulated/0/Pictures"));
-        addPopupItem("Penyimpanan Internal", () -> openFinder("/storage/emulated/0"));
-        addPopupDivider();
-        addPopupItem("Files by Google (Cadangan)", () -> launchPackage(PKG_GOOGLE_FILES));
-        showPopup();
+        LinearLayout menu = beginDropdownPopup("file", 96, 235);
+        if (menu == null) return;
+        addPopupItem(menu, "Buka Finder (Material Files)", () -> openFinder(null));
+        addPopupDivider(menu);
+        addPopupItem(menu, "Folder Download", () -> openFinder("/storage/emulated/0/Download"));
+        addPopupItem(menu, "Folder Documents", () -> openFinder("/storage/emulated/0/Documents"));
+        addPopupItem(menu, "Folder Pictures", () -> openFinder("/storage/emulated/0/Pictures"));
+        addPopupItem(menu, "Penyimpanan Internal", () -> openFinder("/storage/emulated/0"));
+        addPopupDivider(menu);
+        addPopupItem(menu, "Files by Google (Cadangan)", () -> launchPackage(PKG_GOOGLE_FILES));
+        showDropdownPopup();
     }
 
     private void toggleViewMenu() {
-        if (!beginPopup("view", 142, 255)) return;
-        addPopupItem("Mode Portrait (Vertikal)", () -> setOrientationExplicit(true));
-        addPopupItem("Mode Landscape (Horizontal)", () -> setOrientationExplicit(false));
-        addPopupItem(isAutoRotateOn() ? "✓ Auto-Rotate Aktif" : "Auto-Rotate Mati (Aktifkan)", this::toggleAutoRotate);
-        addPopupDivider();
+        LinearLayout menu = beginDropdownPopup("view", 142, 260);
+        if (menu == null) return;
+        addPopupItem(menu, "Mode Portrait (Vertikal)", () -> setOrientationExplicit(true));
+        addPopupItem(menu, "Mode Landscape (Horizontal)", () -> setOrientationExplicit(false));
+        addPopupItem(menu, isAutoRotateOn() ? "✓ Auto-Rotate Aktif" : "Auto-Rotate Mati (Aktifkan)", this::toggleAutoRotate);
+        addPopupDivider(menu);
         int curDpi = getPreferredPcModeDpi();
-        addPopupItem((curDpi == 340 ? "✓ " : "") + "Skala PC: 340 dpi (Padat 13\")", () -> setPreferredPcModeDpi(340));
-        addPopupItem((curDpi == 360 ? "✓ " : "") + "Skala PC: 360 dpi (Seimbang)", () -> setPreferredPcModeDpi(360));
-        addPopupItem((curDpi == 380 ? "✓ " : "") + "Skala PC: 380 dpi (Sedang)", () -> setPreferredPcModeDpi(380));
-        addPopupItem((curDpi == 400 ? "✓ " : "") + "Skala PC: 400 dpi (Native)", () -> setPreferredPcModeDpi(400));
-        addPopupItem((curDpi == 440 ? "✓ " : "") + "Skala PC: 440 dpi (Bawaan ZUI)", () -> setPreferredPcModeDpi(440));
-        addPopupDivider();
-        addPopupItem("Wallpaper: Sonoma Dark", () -> applyWallpaper(true));
-        addPopupItem("Wallpaper: Sonoma Light", () -> applyWallpaper(false));
-        showPopup();
+        addPopupItem(menu, (curDpi == 340 ? "✓ " : "") + "Skala PC: 340 dpi (Padat 13\")", () -> setPreferredPcModeDpi(340));
+        addPopupItem(menu, (curDpi == 360 ? "✓ " : "") + "Skala PC: 360 dpi (Seimbang)", () -> setPreferredPcModeDpi(360));
+        addPopupItem(menu, (curDpi == 380 ? "✓ " : "") + "Skala PC: 380 dpi (Sedang)", () -> setPreferredPcModeDpi(380));
+        addPopupItem(menu, (curDpi == 400 ? "✓ " : "") + "Skala PC: 400 dpi (Native)", () -> setPreferredPcModeDpi(400));
+        addPopupItem(menu, (curDpi == 440 ? "✓ " : "") + "Skala PC: 440 dpi (Bawaan ZUI)", () -> setPreferredPcModeDpi(440));
+        addPopupDivider(menu);
+        boolean hideStylus = isHideStylusInPcMode();
+        addPopupItem(menu, hideStylus ? "✓ Sembunyikan Tombol Stylus" : "Sembunyikan Tombol Stylus", () -> setHideStylusInPcMode(!hideStylus));
+        addPopupItem(menu, isDarkTheme() ? "Beralih ke Light Mode" : "Beralih ke Dark Mode", this::toggleDarkMode);
+        addPopupItem(menu, "Wallpaper: Sonoma Dark", () -> applyWallpaper(true));
+        addPopupItem(menu, "Wallpaper: Sonoma Light", () -> applyWallpaper(false));
+        showDropdownPopup();
     }
 
     private void toggleWindowMenu() {
         int x = isCompactPortrait ? 110 : 192;
-        if (!beginPopup("window", x, 245)) return;
-        addPopupItem("Mission Control (Recent Apps)", () -> performGlobalAction(GLOBAL_ACTION_RECENTS));
-        addPopupItem("Tampilkan Desktop (Home)", () -> performGlobalAction(GLOBAL_ACTION_HOME));
-        addPopupDivider();
-        addPopupItem(isPortraitNow() ? "Putar ke Landscape" : "Putar ke Portrait", this::togglePortraitLandscape);
-        addPopupItem(isAutoRotateOn() ? "✓ Auto-Rotate Aktif" : "Aktifkan Auto-Rotate", this::toggleAutoRotate);
+        LinearLayout menu = beginDropdownPopup("window", x, 245);
+        if (menu == null) return;
+        addPopupItem(menu, "Mission Control (Recent Apps)", () -> performGlobalAction(GLOBAL_ACTION_RECENTS));
+        addPopupItem(menu, "Tampilkan Desktop (Home)", () -> performGlobalAction(GLOBAL_ACTION_HOME));
+        addPopupDivider(menu);
+        addPopupItem(menu, isPortraitNow() ? "Putar ke Landscape" : "Putar ke Portrait", this::togglePortraitLandscape);
+        addPopupItem(menu, isAutoRotateOn() ? "✓ Auto-Rotate Aktif" : "Aktifkan Auto-Rotate", this::toggleAutoRotate);
         int curDpi = getPreferredPcModeDpi();
-        addPopupItem(curDpi == 360 ? "✓ Skala PC: 360 dpi (Beralih 440)" : "Aktifkan Skala PC: 360 dpi",
+        addPopupItem(menu, curDpi == 360 ? "✓ Skala PC: 360 dpi (Beralih 440)" : "Aktifkan Skala PC: 360 dpi",
                 () -> setPreferredPcModeDpi(curDpi == 360 ? 440 : 360));
-        addPopupDivider();
-        addPopupItem("Navigasi Kembali (Back)", () -> performGlobalAction(GLOBAL_ACTION_BACK));
-        addPopupItem("Launchpad (Semua Aplikasi)", this::openLaunchpad);
-        showPopup();
+        addPopupDivider(menu);
+        addPopupItem(menu, "Navigasi Kembali (Back)", () -> performGlobalAction(GLOBAL_ACTION_BACK));
+        addPopupItem(menu, "Launchpad (Semua Aplikasi)", this::openLaunchpad);
+        showDropdownPopup();
     }
 
-    private void addPopupItem(String text, Runnable action) {
+    private void addPopupItem(LinearLayout host, String text, Runnable action) {
+        boolean dark = isDarkTheme();
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextColor(Color.parseColor("#F5FFFFFF"));
+        tv.setTextColor(Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A"));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setPadding(dp(10), dp(7), dp(10), dp(7));
 
         GradientDrawable pressedBg = new GradientDrawable();
-        pressedBg.setColor(Color.parseColor("#0A84FF"));
+        pressedBg.setColor(Color.parseColor("#FF0A84FF"));
         pressedBg.setCornerRadius(dp(6));
+        GradientDrawable hoverBg = new GradientDrawable();
+        hoverBg.setColor(Color.parseColor("#CC0A84FF"));
+        hoverBg.setCornerRadius(dp(6));
+
         StateListDrawable sld = new StateListDrawable();
         sld.addState(new int[]{android.R.attr.state_pressed}, pressedBg);
+        sld.addState(new int[]{android.R.attr.state_hovered}, hoverBg);
         tv.setBackground(sld);
         tv.setClickable(true);
         tv.setOnClickListener(v -> {
             dismissPopup();
             action.run();
         });
-        popupMenu.addView(tv);
+        host.addView(tv);
     }
 
-    private void addPopupDivider() {
+    private void addPopupDivider(LinearLayout host) {
+        boolean dark = isDarkTheme();
         View d = new View(this);
-        d.setBackgroundColor(Color.parseColor("#2BFFFFFF"));
+        d.setBackgroundColor(Color.parseColor(dark ? "#26FFFFFF" : "#1C000000"));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
         lp.topMargin = dp(4);
         lp.bottomMargin = dp(4);
         lp.leftMargin = dp(6);
         lp.rightMargin = dp(6);
-        popupMenu.addView(d, lp);
+        host.addView(d, lp);
     }
 
-    private void dismissPopup() {
-        if (isPopupAttached && popupMenu != null) {
-            try { wm.removeView(popupMenu); } catch (Throwable ignored) {}
-            isPopupAttached = false;
+    // -------------------------------------------------------------------------
+    // Authentic macOS Control Center Popover (Top-Right Glass Grid)
+    // -------------------------------------------------------------------------
+
+    private void toggleControlCenterPopover() {
+        if (isOverlayAttached && "cc".equals(activePopupTag)) {
+            dismissPopup();
+            return;
         }
-        activePopupTag = null;
+        dismissPopup();
+
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(12), dp(12), dp(12), dp(12));
+        root.setBackground(makeGlassPanelDrawable(16));
+        root.setElevation(dp(18));
+
+        // Row 1: 2x2 Connectivity & System Mode Tiles
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.addView(makeControlTile("Wi-Fi", isWifiConnected() ? "Terhubung" : "Mati", isWifiConnected(), () -> {
+            dismissPopup();
+            openSettings(Settings.ACTION_WIFI_SETTINGS);
+        }), makeWeightedLp(0, 1f, 0, 0, dp(8), 0));
+        row1.addView(makeControlTile("Bluetooth", isBluetoothEnabled() ? "Aktif" : "Mati", isBluetoothEnabled(), () -> {
+            dismissPopup();
+            openSettings(Settings.ACTION_BLUETOOTH_SETTINGS);
+        }), makeWeightedLp(0, 1f, 0, 0, 0, 0));
+        root.addView(row1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2Lp.topMargin = dp(8);
+        row2.addView(makeControlTile("Auto-Rotate", isAutoRotateOn() ? "Aktif" : "Terkunci", isAutoRotateOn(), () -> {
+            toggleAutoRotate();
+            dismissPopup();
+            toggleControlCenterPopover();
+        }), makeWeightedLp(0, 1f, 0, 0, dp(8), 0));
+        row2.addView(makeControlTile(dark ? "Dark Mode" : "Light Mode", dark ? "Gelap" : "Terang", dark, () -> {
+            dismissPopup();
+            toggleDarkMode();
+        }), makeWeightedLp(0, 1f, 0, 0, 0, 0));
+        root.addView(row2, r2Lp);
+
+        // Row 3: Display Brightness Slider Card
+        LinearLayout brightCard = makeSliderCard("Display", fg, fgMuted);
+        SeekBar brightSeek = new SeekBar(this);
+        brightSeek.setMax(255);
+        int curBright = 140;
+        try { curBright = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 140); } catch (Throwable ignored) {}
+        brightSeek.setProgress(Math.max(10, Math.min(255, curBright)));
+        brightSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                try {
+                    Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+                    Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, Math.max(10, progress));
+                } catch (Throwable ignored) {}
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        brightCard.addView(brightSeek, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(10);
+        root.addView(brightCard, cardLp);
+
+        // Row 4: Sound Volume Slider Card
+        AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+        int maxVol = (am != null) ? Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 15;
+        int curVol = (am != null) ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : 8;
+        LinearLayout volCard = makeSliderCard("Sound", fg, fgMuted);
+        SeekBar volSeek = new SeekBar(this);
+        volSeek.setMax(maxVol);
+        volSeek.setProgress(curVol);
+        volSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser || am == null) return;
+                try { am.setStreamVolume(AudioManager.STREAM_MUSIC, progress, 0); } catch (Throwable ignored) {}
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        volCard.addView(volSeek, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams volLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        volLp.topMargin = dp(8);
+        root.addView(volCard, volLp);
+
+        // Row 5: PC Mode DPI Scale Segmented Bar
+        LinearLayout dpiCard = makeSliderCard("PC Mode Scale (DPI)", fg, fgMuted);
+        LinearLayout dpiRow = new LinearLayout(this);
+        dpiRow.setOrientation(LinearLayout.HORIZONTAL);
+        int curDpi = getPreferredPcModeDpi();
+        int[] dpis = new int[]{340, 360, 380, 400, 440};
+        for (int i = 0; i < dpis.length; i++) {
+            final int d = dpis[i];
+            boolean sel = (d == curDpi);
+            TextView chip = new TextView(this);
+            chip.setText(String.valueOf(d));
+            chip.setGravity(Gravity.CENTER);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            chip.setTypeface(Typeface.create("sans-serif-medium", sel ? Typeface.BOLD : Typeface.NORMAL));
+            chip.setTextColor(sel ? Color.WHITE : fg);
+            chip.setPadding(0, dp(6), 0, dp(6));
+            chip.setBackground(makeSubCardDrawable(8, sel));
+            chip.setOnClickListener(v -> {
+                dismissPopup();
+                setPreferredPcModeDpi(d);
+            });
+            dpiRow.addView(chip, makeWeightedLp(0, 1f, 0, 0, i < dpis.length - 1 ? dp(4) : 0, 0));
+        }
+        dpiCard.addView(dpiRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams dpiLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dpiLp.topMargin = dp(8);
+        root.addView(dpiCard, dpiLp);
+
+        // Row 6: Desktop Utilities (Stylus Pill Toggle + Android Quick Settings fallback)
+        LinearLayout utilRow = new LinearLayout(this);
+        utilRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams utilLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        utilLp.topMargin = dp(8);
+        boolean hideStylus = isHideStylusInPcMode();
+        utilRow.addView(makeControlTile("Stylus Pill", hideStylus ? "Tersembunyi" : "Tampil", hideStylus, () -> {
+            setHideStylusInPcMode(!hideStylus);
+            dismissPopup();
+            toggleControlCenterPopover();
+        }), makeWeightedLp(0, 1f, 0, 0, dp(8), 0));
+        utilRow.addView(makeControlTile("Quick Panel", "ZUI Native ↗", false, () -> {
+            dismissPopup();
+            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS);
+        }), makeWeightedLp(0, 1f, 0, 0, 0, 0));
+        root.addView(utilRow, utilLp);
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(316),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.x = dp(10);
+        lp.y = (barParams != null ? barParams.height : dp(28)) + dp(6);
+
+        root.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+
+        attachOverlay(root, lp, "cc");
     }
+
+    private LinearLayout makeControlTile(String title, String subtitle, boolean active, Runnable onClick) {
+        boolean dark = isDarkTheme();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.setBackground(makeSubCardDrawable(11, active));
+        box.setClickable(true);
+        box.setOnClickListener(v -> onClick.run());
+
+        TextView t1 = new TextView(this);
+        t1.setText(title);
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        t1.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        t1.setTextColor(active ? Color.WHITE : Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A"));
+        t1.setSingleLine(true);
+
+        TextView t2 = new TextView(this);
+        t2.setText(subtitle);
+        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        t2.setTextColor(active ? Color.parseColor("#E6FFFFFF") : Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A"));
+        t2.setSingleLine(true);
+
+        box.addView(t1);
+        box.addView(t2);
+        return box;
+    }
+
+    private LinearLayout makeSliderCard(String title, int fg, int fgMuted) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(10), dp(8), dp(10), dp(8));
+        card.setBackground(makeSubCardDrawable(11, false));
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setTextColor(fgMuted);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(4);
+        card.addView(tv, tLp);
+        return card;
+    }
+
+    private LinearLayout.LayoutParams makeWeightedLp(int w, float weight, int l, int t, int r, int b) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+        lp.setMargins(l, t, r, b);
+        return lp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Authentic macOS Spotlight Search Modal (Apps + Inline Math + Quick Actions)
+    // -------------------------------------------------------------------------
+
+    private void preloadAppIndexAsync() {
+        new Thread(() -> {
+            try {
+                PackageManager pm = getPackageManager();
+                Intent main = new Intent(Intent.ACTION_MAIN);
+                main.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+                List<AppEntry> built = new ArrayList<>();
+                for (ResolveInfo ri : infos) {
+                    if (ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    CharSequence lbl = ri.loadLabel(pm);
+                    String name = (lbl != null && lbl.length() > 0) ? lbl.toString() : pkg;
+                    Drawable ic = null;
+                    try { ic = ri.loadIcon(pm); } catch (Throwable ignored) {}
+                    built.add(new AppEntry(name, pkg, ic));
+                }
+                Collections.sort(built, Comparator.comparing(a -> a.labelLower));
+                synchronized (cachedApps) {
+                    cachedApps.clear();
+                    cachedApps.addAll(built);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "App index err", t);
+            }
+        }).start();
+    }
+
+    private void toggleSpotlightModal() {
+        if (isOverlayAttached && "spotlight".equals(activePopupTag)) {
+            dismissPopup();
+            return;
+        }
+        dismissPopup();
+        if (cachedApps.isEmpty()) preloadAppIndexAsync();
+
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#88FFFFFF" : "#8016161A");
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setBackground(makeGlassPanelDrawable(16));
+        card.setElevation(dp(24));
+
+        // Search Input Row
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        SpotlightIconView icon = new SpotlightIconView(this);
+        icon.setDark(dark);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        icLp.rightMargin = dp(10);
+        inputRow.addView(icon, icLp);
+
+        EditText et = new EditText(this);
+        et.setHint("Spotlight Search (apps, math e.g. 250*1.11, commands...)");
+        et.setHintTextColor(fgMuted);
+        et.setTextColor(fg);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        et.setSingleLine(true);
+        et.setBackground(null);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        et.setImeOptions(EditorInfo.IME_ACTION_GO);
+        inputRow.addView(et, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(fgMuted);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
+        closeBtn.setOnClickListener(v -> dismissPopup());
+        inputRow.addView(closeBtn);
+
+        card.addView(inputRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View div = new View(this);
+        div.setBackgroundColor(Color.parseColor(dark ? "#22FFFFFF" : "#18000000"));
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        dLp.topMargin = dp(8);
+        dLp.bottomMargin = dp(6);
+        card.addView(div, dLp);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout resultsBox = new LinearLayout(this);
+        resultsBox.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(resultsBox);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        card.addView(scroll, scLp);
+
+        final Runnable[] topAction = new Runnable[]{null};
+        Runnable populate = () -> {
+            resultsBox.removeAllViews();
+            topAction[0] = null;
+            String raw = et.getText() != null ? et.getText().toString().trim() : "";
+            String q = raw.toLowerCase(Locale.US);
+
+            // 1. Inline Math Calculator
+            Double calc = tryEvalMath(raw);
+            if (calc != null && !Double.isNaN(calc) && !Double.isInfinite(calc)) {
+                String formatted = new DecimalFormat("#.######").format(calc);
+                Runnable copyAct = () -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Spotlight", formatted));
+                        Toast.makeText(this, "Disalin: " + formatted, Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {}
+                };
+                if (topAction[0] == null) topAction[0] = copyAct;
+                addSpotlightRow(resultsBox, null, "= " + formatted, "Kalkulator · Ketuk untuk menyalin", true, copyAct);
+            }
+
+            // 2. Quick System Actions matching query (or defaults when empty)
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Finder (Material Files)", "Folder & Berkas", "finder files berkas folder", () -> openFinder(null));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Downloads", "/sdcard/Download", "download unduhan", () -> openFinder("/storage/emulated/0/Download"));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Documents", "/sdcard/Documents", "documents dokumen", () -> openFinder("/storage/emulated/0/Documents"));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Control Center", "Wi-Fi, Brightness, Volume, DPI", "control center wifi bluetooth volume brightness", this::toggleControlCenterPopover);
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 360 dpi (Seimbang)", "Atur kepadatan PC Mode", "360 dpi skala", () -> setPreferredPcModeDpi(360));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 340 dpi (Padat 13\")", "Atur kepadatan PC Mode", "340 dpi skala", () -> setPreferredPcModeDpi(340));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Mode Portrait / Landscape", "Putar layar PC Mode", "portrait landscape rotasi putar", this::togglePortraitLandscape);
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Dark / Light Mode", "Ganti tema sistem", "dark light tema mode", this::toggleDarkMode);
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "About This Legion", "Spesifikasi perangkat keras", "about tentang legion spek", this::showAboutThisLegionDialog);
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Lock Screen", "Kunci layar perangkat", "lock kunci sleep", () -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN));
+
+            // 3. Installed Apps Search
+            List<AppEntry> matches = new ArrayList<>();
+            synchronized (cachedApps) {
+                for (AppEntry app : cachedApps) {
+                    if (q.isEmpty()) {
+                        if (matches.size() < 6) matches.add(app);
+                    } else if (app.labelLower.startsWith(q)) {
+                        matches.add(0, app);
+                    } else if (app.labelLower.contains(q) || app.pkg.toLowerCase(Locale.US).contains(q)) {
+                        matches.add(app);
+                    }
+                }
+            }
+            int limit = Math.min(matches.size(), 10);
+            for (int i = 0; i < limit; i++) {
+                AppEntry app = matches.get(i);
+                Runnable act = () -> launchPackage(app.pkg);
+                boolean first = (topAction[0] == null);
+                if (first) topAction[0] = act;
+                addSpotlightRow(resultsBox, app.icon, app.label, "Aplikasi", first, act);
+            }
+            int rowCount = resultsBox.getChildCount();
+            ViewGroup.LayoutParams slp = scroll.getLayoutParams();
+            if (slp != null) {
+                int wantH = (rowCount > 5) ? dp(240) : ViewGroup.LayoutParams.WRAP_CONTENT;
+                if (slp.height != wantH) {
+                    slp.height = wantH;
+                    scroll.setLayoutParams(slp);
+                }
+            }
+        };
+
+        populate.run();
+        et.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { populate.run(); }
+        });
+        et.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                if (topAction[0] != null) {
+                    Runnable run = topAction[0];
+                    dismissPopup();
+                    run.run();
+                }
+                return true;
+            }
+            return false;
+        });
+        et.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_BACK) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int modalW = Math.min(dp(540), (int) (dm.widthPixels * 0.90f));
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                modalW,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = dp(isCompactPortrait ? 84 : 110);
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE;
+        enableModalBlur(lp, 26, 0.24f);
+
+        card.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+
+        attachOverlay(card, lp, "spotlight");
+        et.requestFocus();
+    }
+
+    private void addSpotlightActionIfMatch(LinearLayout host, Runnable[] topAction, String q,
+                                           String title, String subtitle, String keywords, Runnable action) {
+        if (!q.isEmpty() && !title.toLowerCase(Locale.US).contains(q) && !keywords.contains(q)) return;
+        if (q.isEmpty() && host.getChildCount() >= 4) return;
+        boolean first = (topAction[0] == null);
+        if (first) topAction[0] = action;
+        addSpotlightRow(host, null, title, subtitle, first, action);
+    }
+
+    private void addSpotlightRow(LinearLayout host, Drawable icon, String title, String subtitle, boolean highlight, Runnable action) {
+        boolean dark = isDarkTheme();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(7), dp(10), dp(7));
+        row.setClickable(true);
+
+        if (highlight) {
+            row.setBackground(makeSubCardDrawable(9, true));
+        } else {
+            GradientDrawable hover = new GradientDrawable();
+            hover.setColor(Color.parseColor(dark ? "#1FFFFFFF" : "#14000000"));
+            hover.setCornerRadius(dp(9));
+            StateListDrawable sld = new StateListDrawable();
+            sld.addState(new int[]{android.R.attr.state_pressed}, hover);
+            sld.addState(new int[]{android.R.attr.state_hovered}, hover);
+            row.setBackground(sld);
+        }
+
+        if (icon != null) {
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(icon);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(24), dp(24));
+            ilp.rightMargin = dp(10);
+            row.addView(iv, ilp);
+        } else {
+            TextView badge = new TextView(this);
+            badge.setText("⌘");
+            badge.setGravity(Gravity.CENTER);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            badge.setTextColor(highlight ? Color.WHITE : Color.parseColor(dark ? "#CCFFFFFF" : "#CC16161A"));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(24), dp(24));
+            blp.rightMargin = dp(10);
+            row.addView(badge, blp);
+        }
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+
+        TextView t1 = new TextView(this);
+        t1.setText(title);
+        t1.setSingleLine(true);
+        t1.setEllipsize(TextUtils.TruncateAt.END);
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        t1.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t1.setTextColor(highlight ? Color.WHITE : Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A"));
+
+        TextView t2 = new TextView(this);
+        t2.setText(subtitle);
+        t2.setSingleLine(true);
+        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        t2.setTextColor(highlight ? Color.parseColor("#E0FFFFFF") : Color.parseColor(dark ? "#88FFFFFF" : "#8016161A"));
+
+        texts.addView(t1);
+        texts.addView(t2);
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.setOnClickListener(v -> {
+            dismissPopup();
+            action.run();
+        });
+        host.addView(row);
+    }
+
+    /** Lightweight safe arithmetic evaluator for Spotlight inline math (e.g., 250*1.11, (1920+640)/2). */
+    private static Double tryEvalMath(String expr) {
+        if (expr == null || expr.isEmpty()) return null;
+        boolean hasOp = false;
+        for (int i = 0; i < expr.length(); i++) {
+            char c = expr.charAt(i);
+            if (c == '+' || c == '-' || c == '*' || c == '/' || c == '(' || c == ')') hasOp = true;
+            else if (!Character.isDigit(c) && c != '.' && c != ' ') return null;
+        }
+        if (!hasOp) return null;
+        try {
+            return new Object() {
+                int pos = -1, ch;
+                void nextChar() { ch = (++pos < expr.length()) ? expr.charAt(pos) : -1; }
+                boolean eat(int target) {
+                    while (ch == ' ') nextChar();
+                    if (ch == target) { nextChar(); return true; }
+                    return false;
+                }
+                double parse() {
+                    nextChar();
+                    double x = parseExpression();
+                    if (pos < expr.length()) throw new RuntimeException("Unexpected");
+                    return x;
+                }
+                double parseExpression() {
+                    double x = parseTerm();
+                    for (;;) {
+                        if (eat('+')) x += parseTerm();
+                        else if (eat('-')) x -= parseTerm();
+                        else return x;
+                    }
+                }
+                double parseTerm() {
+                    double x = parseFactor();
+                    for (;;) {
+                        if (eat('*')) x *= parseFactor();
+                        else if (eat('/')) x /= parseFactor();
+                        else return x;
+                    }
+                }
+                double parseFactor() {
+                    if (eat('+')) return parseFactor();
+                    if (eat('-')) return -parseFactor();
+                    double x;
+                    int start = this.pos;
+                    if (eat('(')) {
+                        x = parseExpression();
+                        if (!eat(')')) throw new RuntimeException("Unclosed");
+                    } else if ((ch >= '0' && ch <= '9') || ch == '.') {
+                        while ((ch >= '0' && ch <= '9') || ch == '.') nextChar();
+                        x = Double.parseDouble(expr.substring(start, this.pos));
+                    } else {
+                        throw new RuntimeException("Bad token");
+                    }
+                    return x;
+                }
+            }.parse();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Authentic "About This Legion" macOS Glass Dialog
+    // -------------------------------------------------------------------------
+
+    private void showAboutThisLegionDialog() {
+        dismissPopup();
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(20), dp(18), dp(20), dp(16));
+        card.setBackground(makeGlassPanelDrawable(16));
+        card.setElevation(dp(22));
+
+        // Emblem icon
+        AboutTabletBadgeView badge = new AboutTabletBadgeView(this);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(64), dp(46));
+        bLp.bottomMargin = dp(10);
+        card.addView(badge, bLp);
+
+        TextView title = new TextView(this);
+        title.setText("Legion Tab Y700");
+        title.setTextColor(fg);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        card.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Gen 3 (TB321FU) · macOS PC Mode");
+        sub.setTextColor(fgMuted);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.bottomMargin = dp(14);
+        card.addView(sub, subLp);
+
+        String ramStr = "12/16 GB LPDDR5X";
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                double rawGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0);
+                int tier = (rawGb <= 9.0) ? 8 : (rawGb <= 13.0) ? 12 : (rawGb <= 17.0) ? 16 : 24;
+                ramStr = tier + " GB LPDDR5X";
+            }
+        } catch (Throwable ignored) {}
+
+        Rect maxB = wm.getMaximumWindowMetrics().getBounds();
+        int longSide = Math.max(maxB.width(), maxB.height());
+        int shortSide = Math.min(maxB.width(), maxB.height());
+        String dispStr = longSide + " × " + shortSide + " @ " + getCurrentForcedDensity() + " dpi";
+
+        addSpecRow(card, "Chip", "Snapdragon 8 Gen 3 (SM8650)", fg, fgMuted);
+        addSpecRow(card, "Memory", ramStr, fg, fgMuted);
+        addSpecRow(card, "Display", dispStr, fg, fgMuted);
+        addSpecRow(card, "System", "ZUI 17.5 · Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")", fg, fgMuted);
+        addSpecRow(card, "Suite", SUITE_VERSION, fg, fgMuted);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = dp(14);
+
+        TextView moreBtn = makeDialogButton("System Settings...", false);
+        moreBtn.setOnClickListener(v -> {
+            dismissPopup();
+            openSettings(Settings.ACTION_DEVICE_INFO_SETTINGS);
+        });
+        TextView okBtn = makeDialogButton("Tutup", true);
+        okBtn.setOnClickListener(v -> dismissPopup());
+
+        btnRow.addView(moreBtn, makeWeightedLp(0, 1f, 0, 0, dp(8), 0));
+        btnRow.addView(okBtn, makeWeightedLp(0, 1f, 0, 0, 0, 0));
+        card.addView(btnRow, brLp);
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(320),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.CENTER;
+        enableModalBlur(lp, 26, 0.24f);
+
+        card.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+        attachOverlay(card, lp, "about");
+    }
+
+    private void addSpecRow(LinearLayout host, String key, String val, int fg, int fgMuted) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setPadding(0, dp(3), 0, dp(3));
+
+        TextView tk = new TextView(this);
+        tk.setText(key);
+        tk.setGravity(Gravity.END);
+        tk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tk.setTextColor(fgMuted);
+        tk.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams kLp = new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT);
+        kLp.rightMargin = dp(10);
+
+        TextView tv = new TextView(this);
+        tv.setText(val);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextColor(fg);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+
+        r.addView(tk, kLp);
+        r.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        host.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private TextView makeDialogButton(String label, boolean primary) {
+        boolean dark = isDarkTheme();
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        btn.setTextColor(primary ? Color.WHITE : Color.parseColor(dark ? "#E8FFFFFF" : "#FF16161A"));
+        btn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        btn.setBackground(makeSubCardDrawable(8, primary));
+        btn.setClickable(true);
+        return btn;
+    }
+
+    // -------------------------------------------------------------------------
+    // App Launching, Wallpapers, Responsive Layout & Active App Tracking
+    // -------------------------------------------------------------------------
 
     private void openFinder(String folderPath) {
         try {
@@ -740,6 +1681,7 @@ public class MacMenuBarService extends AccessibilityService {
                     }
                 }
             }
+            applyBarTheme();
             updateClock();
             updateRotateIndicator();
         } catch (Throwable ignored) {}
@@ -771,17 +1713,7 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private void updateWifi() {
-        if (wifiView == null) return;
-        boolean connected = false;
-        try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            Network net = cm.getActiveNetwork();
-            if (net != null) {
-                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                connected = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
-            }
-        } catch (Throwable ignored) {}
-        wifiView.setConnected(connected);
+        if (wifiView != null) wifiView.setConnected(isWifiConnected());
     }
 
     private boolean isIgnoredPackage(String pkg) {
@@ -901,11 +1833,18 @@ public class MacMenuBarService extends AccessibilityService {
         super.onDestroy();
     }
 
+    // -------------------------------------------------------------------------
+    // Vector Menu Bar Icons (Theme-Adaptive Light & Dark)
+    // -------------------------------------------------------------------------
+
     private static class AppleLogoView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        AppleLogoView(Context c) { super(c); p.setColor(Color.WHITE); p.setStyle(Paint.Style.FILL); }
+        private boolean dark = true;
+        AppleLogoView(Context c) { super(c); p.setStyle(Paint.Style.FILL); }
+        void setDark(boolean d) { dark = d; invalidate(); }
         @Override
         protected void onDraw(Canvas canvas) {
+            p.setColor(dark ? Color.WHITE : Color.parseColor("#FF16161A"));
             float w = getWidth(), h = getHeight();
             float s = Math.min(w, h) * 0.72f;
             float ox = (w - s) / 2f, oy = (h - s) / 2f;
@@ -940,9 +1879,12 @@ public class MacMenuBarService extends AccessibilityService {
 
     private static class SpotlightIconView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        SpotlightIconView(Context c) { super(c); p.setColor(Color.parseColor("#E8FFFFFF")); p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); }
+        private boolean dark = true;
+        SpotlightIconView(Context c) { super(c); p.setStyle(Paint.Style.STROKE); p.setStrokeCap(Paint.Cap.ROUND); }
+        void setDark(boolean d) { dark = d; invalidate(); }
         @Override
         protected void onDraw(Canvas canvas) {
+            p.setColor(Color.parseColor(dark ? "#E8FFFFFF" : "#D816161A"));
             float w = getWidth(), h = getHeight();
             float s = Math.min(w, h);
             p.setStrokeWidth(Math.max(1.8f, s * 0.11f));
@@ -953,12 +1895,12 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    /** Crisp macOS-style Screen Rotation toggle icon (highlights soft cyan when Auto-Rotate is ON). */
     private static class RotateIconView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF arcRect = new RectF();
         private boolean autoRotate = false;
         private boolean portrait = false;
+        private boolean dark = true;
 
         RotateIconView(Context c) {
             super(c);
@@ -966,6 +1908,8 @@ public class MacMenuBarService extends AccessibilityService {
             p.setStrokeCap(Paint.Cap.ROUND);
             p.setStrokeJoin(Paint.Join.ROUND);
         }
+
+        void setDark(boolean d) { dark = d; invalidate(); }
 
         void setState(boolean isPort, boolean isAuto) {
             if (this.portrait != isPort || this.autoRotate != isAuto) {
@@ -979,21 +1923,19 @@ public class MacMenuBarService extends AccessibilityService {
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float s = Math.min(w, h);
-            p.setColor(autoRotate ? Color.parseColor("#64D2FF") : Color.parseColor("#E8FFFFFF"));
+            int normal = Color.parseColor(dark ? "#E8FFFFFF" : "#D816161A");
+            p.setColor(autoRotate ? Color.parseColor(dark ? "#64D2FF" : "#007AFF") : normal);
             p.setStrokeWidth(Math.max(1.5f, s * 0.095f));
             float r = s * 0.34f;
             float cx = w * 0.5f, cy = h * 0.5f;
             arcRect.set(cx - r, cy - r, cx + r, cy + r);
-            // Smooth 270-degree rotation arc ending cleanly at 3 o'clock
             canvas.drawArc(arcRect, 40f, 275f, false, p);
-            // Crisp tangent arrow head at ~315 deg (top-right)
             float rad = (float) Math.toRadians(315.0);
             float ax = cx + r * (float) Math.cos(rad);
             float ay = cy + r * (float) Math.sin(rad);
             float a = s * 0.16f;
             canvas.drawLine(ax, ay, ax - a * 1.0f, ay - a * 0.10f, p);
             canvas.drawLine(ax, ay, ax - a * 0.12f, ay - a * 0.95f, p);
-            // Clean minimal tablet orientation outline in center
             p.setStrokeWidth(Math.max(1.2f, s * 0.08f));
             float rw = portrait ? s * 0.14f : s * 0.24f;
             float rh = portrait ? s * 0.24f : s * 0.14f;
@@ -1003,21 +1945,25 @@ public class MacMenuBarService extends AccessibilityService {
 
     private static class ControlCenterIconView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean dark = true;
         ControlCenterIconView(Context c) { super(c); }
+        void setDark(boolean d) { dark = d; invalidate(); }
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float pw = w * 0.72f, ph = h * 0.30f;
             float ox = (w - pw) / 2f;
             float r = ph / 2f;
+            int fg = Color.parseColor(dark ? "#E6FFFFFF" : "#D816161A");
+            int bg = Color.parseColor(dark ? "#D916161C" : "#DDF3F4F8");
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(Math.max(1.4f, h * 0.08f));
-            p.setColor(Color.parseColor("#E6FFFFFF"));
+            p.setColor(fg);
             canvas.drawRoundRect(new RectF(ox, h * 0.16f, ox + pw, h * 0.16f + ph), r, r, p);
             p.setStyle(Paint.Style.FILL);
             canvas.drawCircle(ox + r, h * 0.16f + r, r * 0.72f, p);
             canvas.drawRoundRect(new RectF(ox, h * 0.56f, ox + pw, h * 0.56f + ph), r, r, p);
-            p.setColor(Color.parseColor("#D916161C"));
+            p.setColor(bg);
             canvas.drawCircle(ox + pw - r, h * 0.56f + r, r * 0.72f, p);
         }
     }
@@ -1025,12 +1971,16 @@ public class MacMenuBarService extends AccessibilityService {
     private static class WifiIconView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean connected = true;
+        private boolean dark = true;
         WifiIconView(Context c) { super(c); }
         void setConnected(boolean v) { connected = v; invalidate(); }
+        void setDark(boolean d) { dark = d; invalidate(); }
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
-            p.setColor(connected ? Color.parseColor("#F0FFFFFF") : Color.parseColor("#55FFFFFF"));
+            int onC = Color.parseColor(dark ? "#F0FFFFFF" : "#E016161A");
+            int offC = Color.parseColor(dark ? "#55FFFFFF" : "#4416161A");
+            p.setColor(connected ? onC : offC);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeCap(Paint.Cap.ROUND);
             p.setStrokeWidth(Math.max(1.6f, h * 0.11f));
@@ -1048,17 +1998,20 @@ public class MacMenuBarService extends AccessibilityService {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int pct = 100;
         private boolean charging = false;
+        private boolean dark = true;
         BatteryPillView(Context c) { super(c); }
         void setState(int pVal, boolean chg) { pct = pVal; charging = chg; invalidate(); }
+        void setDark(boolean d) { dark = d; invalidate(); }
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float bodyW = w * 0.86f;
             float pad = Math.max(1.5f, h * 0.12f);
             float r = h * 0.24f;
+            int outline = Color.parseColor(dark ? "#D8FFFFFF" : "#B816161A");
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(Math.max(1.3f, h * 0.10f));
-            p.setColor(Color.parseColor("#D8FFFFFF"));
+            p.setColor(outline);
             canvas.drawRoundRect(new RectF(pad, pad, bodyW, h - pad), r, r, p);
             p.setStyle(Paint.Style.FILL);
             canvas.drawRoundRect(new RectF(bodyW + pad * 0.5f, h * 0.30f, w - pad * 0.4f, h * 0.70f), 2f, 2f, p);
@@ -1066,8 +2019,36 @@ public class MacMenuBarService extends AccessibilityService {
             float fillW = (innerR - innerL) * (pct / 100f);
             if (charging) p.setColor(Color.parseColor("#30D158"));
             else if (pct <= 20) p.setColor(Color.parseColor("#FF453A"));
-            else p.setColor(Color.parseColor("#E6FFFFFF"));
+            else p.setColor(Color.parseColor(dark ? "#E6FFFFFF" : "#D816161A"));
             canvas.drawRoundRect(new RectF(innerL, innerT, innerL + Math.max(2f, fillW), innerB), r * 0.45f, r * 0.45f, p);
+        }
+    }
+
+    /** Crisp vector tablet illustration for the About This Legion glass modal. */
+    private static class AboutTabletBadgeView extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        AboutTabletBadgeView(Context c) { super(c); }
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float pad = 3f;
+            RectF bezel = new RectF(pad, pad, w - pad, h - pad);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.parseColor("#FF1C1E24"));
+            canvas.drawRoundRect(bezel, 12f, 12f, p);
+
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(2.4f);
+            p.setColor(Color.parseColor("#88A2B0C4"));
+            canvas.drawRoundRect(bezel, 12f, 12f, p);
+
+            RectF screen = new RectF(pad + 5f, pad + 5f, w - pad - 5f, h - pad - 5f);
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(screen.left, screen.top, screen.right, screen.bottom,
+                    new int[]{Color.parseColor("#FF1E64C8"), Color.parseColor("#FF39A0ED"), Color.parseColor("#FF48C774")},
+                    null, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(screen, 8f, 8f, p);
+            p.setShader(null);
         }
     }
 }
