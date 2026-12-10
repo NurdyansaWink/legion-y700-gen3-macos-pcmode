@@ -12,9 +12,11 @@ import android.content.res.Resources;
 import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -25,12 +27,16 @@ import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.SurfaceControl;
 import android.view.SurfaceControlViewHost;
 import android.view.View;
@@ -41,10 +47,12 @@ import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -60,9 +68,17 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int TAG_MACOS_DOCK_ITEM = 0x5A4D0009;
     private static final int TAG_CENTER_LISTENER = 0x5A4D000A;
     private static final int TAG_ROOT_CENTER_LISTENER = 0x5A4D000B;
+    private static final int TAG_TRAFFIC_GROUP = 0x5A4D000C;
+    private static final int TAG_WIN_DECOR_REF = 0x5A4D000D;
+    private static final int TAG_DOCK_HOVER_DONE = 0x5A4D000E;
+    private static final int TAG_TRAFFIC_VIEWS = 0x5A4D000F;
+    private static final int TAG_MF_STATUS_BAR = 0x5A4D0026;
 
     private static volatile Context sSysUiContext = null;
     private static volatile View sWorkNavDock = null;
+    private static volatile FinderDockIcon sFinderDockIcon = null;
+    private static volatile TextView sFinderStatusBar = null;
+    private static volatile String sLastMfSubtitle = "";
     private static volatile boolean sPcObserverRegistered = false;
     private static volatile Class<?> sOvDesktopCls = null;
     private static volatile Class<?> sOvcPcModeUtilsCls = null;
@@ -70,19 +86,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.3.2: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.4.0: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.3.2: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.4.0: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.3.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder)");
+            XposedBridge.log(TAG + " v2.4.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -638,6 +654,33 @@ public class MainHook implements IXposedHookLoadPackage {
                                     }
                                 } catch (Throwable ignored) {}
                             }
+
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    if (param.args == null) return;
+                                    View rootView = null;
+                                    for (Object a : param.args) {
+                                        if (a != null && "RelayoutResult".equals(a.getClass().getSimpleName())) {
+                                            Object rv = XposedHelpers.getObjectField(a, "mRootView");
+                                            if (rv instanceof View) rootView = (View) rv;
+                                            break;
+                                        }
+                                    }
+                                    if (rootView == null) return;
+                                    tryProcessDecorRoot(rootView);
+                                    boolean focused = true;
+                                    try {
+                                        focused = XposedHelpers.getBooleanField(param.thisObject, "mHasGlobalFocus");
+                                    } catch (Throwable ignored) {
+                                        try {
+                                            Object ti = XposedHelpers.getObjectField(param.thisObject, "mTaskInfo");
+                                            if (ti != null) focused = XposedHelpers.getBooleanField(ti, "isFocused");
+                                        } catch (Throwable ignored2) {}
+                                    }
+                                    updateCaptionDecorState(rootView, param.thisObject, focused);
+                                } catch (Throwable ignored) {}
+                            }
                         });
                     }
                 }
@@ -669,6 +712,41 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 XposedBridge.log(TAG + " updateCaptionInsets hook err: " + t);
             }
+        }
+
+        // Hook AppHeaderViewHolder.bindData so ZUI focus/theme updates never overwrite our
+        // vector TrafficLightDrawables and always sync Focused (RGB) vs Unfocused (macOS Gray).
+        try {
+            Class<?> ahvCls = XposedHelpers.findClassIfExists(
+                    "com.android.wm.shell.windowdecor.viewholder.AppHeaderViewHolder", cl);
+            if (ahvCls != null) {
+                XposedBridge.hookAllMethods(ahvCls, "bindData", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object capObj = XposedHelpers.getObjectField(param.thisObject, "captionView");
+                            if (!(capObj instanceof View)) return;
+                            boolean focused = true;
+                            if (param.args != null && param.args.length > 0 && param.args[0] != null) {
+                                Object hd = param.args[0];
+                                try {
+                                    focused = XposedHelpers.getBooleanField(hd, "hasGlobalFocus");
+                                } catch (Throwable ignored) {
+                                    try {
+                                        Object ti = XposedHelpers.getObjectField(hd, "taskInfo");
+                                        if (ti != null) focused = XposedHelpers.getBooleanField(ti, "isFocused");
+                                    } catch (Throwable ignored2) {}
+                                }
+                            }
+                            tryProcessDecorRoot((View) capObj);
+                            updateCaptionDecorState((View) capObj, null, focused);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked AppHeaderViewHolder.bindData (Unfocused Gray Traffic Lights)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppHeaderViewHolder hook err: " + t);
         }
     }
 
@@ -813,7 +891,36 @@ public class MainHook implements IXposedHookLoadPackage {
         caption.setGravity(Gravity.CENTER_VERTICAL);
         caption.removeAllViews();
 
-        // 1. Traffic Lights LEFT: Red (Close), Yellow (Minimize), Green (Maximize)
+        // 1. Traffic Lights LEFT: Red (Close), Yellow (Minimize), Green (Maximize + Sequoia Tiling)
+        boolean dark = isDarkTheme(ctx);
+        TrafficLightDrawable dClose = new TrafficLightDrawable(ctx, TrafficLightDrawable.KIND_CLOSE, dark);
+        TrafficLightDrawable dMin = new TrafficLightDrawable(ctx, TrafficLightDrawable.KIND_MIN, dark);
+        TrafficLightDrawable dMax = new TrafficLightDrawable(ctx, TrafficLightDrawable.KIND_MAX, dark);
+        applyTrafficLightDrawable(vClose, dClose);
+        applyTrafficLightDrawable(vMin, dMin);
+        applyTrafficLightDrawable(vMax, dMax);
+
+        TrafficLightDrawable[] tlGroup = new TrafficLightDrawable[]{dClose, dMin, dMax};
+        caption.setTag(TAG_TRAFFIC_GROUP, tlGroup);
+        caption.setTag(TAG_TRAFFIC_VIEWS, new View[]{vClose, vMin, vMax});
+
+        // Synchronized macOS hover glyphs (x, -, expand) across all 3 buttons when pointer enters any one
+        View.OnHoverListener syncHover = (v, ev) -> {
+            int act = ev.getActionMasked();
+            boolean hov = (act == MotionEvent.ACTION_HOVER_ENTER || act == MotionEvent.ACTION_HOVER_MOVE);
+            for (TrafficLightDrawable td : tlGroup) {
+                td.setHovered(hov);
+            }
+            return false;
+        };
+        vClose.setOnHoverListener(syncHover);
+        vMin.setOnHoverListener(syncHover);
+        vMax.setOnHoverListener(syncHover);
+
+        // macOS Sequoia Window Tiling menu on long-press of Green button
+        vMax.setLongClickable(true);
+        vMax.setOnLongClickListener(v -> showSequoiaTilingMenu(caption, v));
+
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(ctx, 26), dp(ctx, 26));
         closeLp.gravity = Gravity.CENTER_VERTICAL;
         closeLp.setMarginStart(dp(ctx, 10));
@@ -973,9 +1080,80 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 });
             }
-            XposedBridge.log(TAG + ": Hooked WorkNavLayout & NavigationBarInflaterView (macOS Finder Dock v2.0)");
+            XposedBridge.log(TAG + ": Hooked WorkNavLayout & NavigationBarInflaterView (macOS Finder Dock v2.4)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + " hookPcDock err: " + t);
+        }
+
+        // Hook WorkNavBaseAdapter.onBindViewHolder to deduplicate running Material Files icon
+        // against our pinned Finder icon and add smooth macOS hover magnification + tooltips.
+        try {
+            Class<?> adapterCls = XposedHelpers.findClassIfExists("com.android.systemui.pcmode.nav.WorkNavBaseAdapter", cl);
+            if (adapterCls != null) {
+                XposedBridge.hookAllMethods(adapterCls, "onBindViewHolder", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < 2) return;
+                            Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                            if (ctx == null || !isPcMode(ctx)) return;
+                            Object listObj = XposedHelpers.getObjectField(param.thisObject, "mNavItemBeanList");
+                            if (!(listObj instanceof List<?>)) return;
+                            List<?> list = (List<?>) listObj;
+
+                            boolean mfRunning = false;
+                            for (Object bean : list) {
+                                if (bean == null) continue;
+                                String pkg = (String) XposedHelpers.getObjectField(bean, "appPackage");
+                                if (PKG_MATERIAL_FILES.equals(pkg)) {
+                                    try {
+                                        if (XposedHelpers.getBooleanField(bean, "isRunning")) mfRunning = true;
+                                    } catch (Throwable ignored) {
+                                        mfRunning = true;
+                                    }
+                                }
+                            }
+                            if (sFinderDockIcon != null) {
+                                sFinderDockIcon.setRunning(mfRunning);
+                            }
+
+                            int pos = ((Integer) param.args[1]);
+                            if (pos < 0 || pos >= list.size()) return;
+                            Object holder = param.args[0];
+                            View itemView = (View) XposedHelpers.getObjectField(holder, "itemView");
+                            Object bean = list.get(pos);
+                            if (itemView == null || bean == null) return;
+
+                            String pkg = (String) XposedHelpers.getObjectField(bean, "appPackage");
+                            String title = (String) XposedHelpers.getObjectField(bean, "title");
+
+                            if (PKG_MATERIAL_FILES.equals(pkg)) {
+                                itemView.setVisibility(View.GONE);
+                                ViewGroup.LayoutParams lp = itemView.getLayoutParams();
+                                if (lp != null && lp.width != 0) {
+                                    lp.width = 0;
+                                    lp.height = 0;
+                                    itemView.setLayoutParams(lp);
+                                }
+                            } else {
+                                if (itemView.getVisibility() != View.VISIBLE) {
+                                    itemView.setVisibility(View.VISIBLE);
+                                    ViewGroup.LayoutParams lp = itemView.getLayoutParams();
+                                    if (lp != null && lp.width == 0) {
+                                        lp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+                                        lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                                        itemView.setLayoutParams(lp);
+                                    }
+                                }
+                                attachDockHoverPolish(itemView, title);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked WorkNavBaseAdapter.onBindViewHolder (Finder dedup + Dock hover scale)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " WorkNavBaseAdapter hook err: " + t);
         }
     }
 
@@ -1158,10 +1336,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private void applyFloatingGlassDock(Context ctx, View dock) {
+        boolean dark = isDarkTheme(ctx);
         GradientDrawable pill = new GradientDrawable();
-        pill.setColor(Color.parseColor("#BF1B1B22"));
+        pill.setColor(Color.parseColor(dark ? "#B81B1C22" : "#CCF2F3F7"));
         pill.setCornerRadius(dp(ctx, 20));
-        pill.setStroke(dp(ctx, 1), Color.parseColor("#44FFFFFF"));
+        pill.setStroke(dp(ctx, 1), Color.parseColor(dark ? "#40FFFFFF" : "#35000000"));
         dock.setBackground(pill);
         dock.setElevation(dp(ctx, 14));
         dock.setPadding(dp(ctx, 12), dp(ctx, 3), dp(ctx, 12), dp(ctx, 3));
@@ -1203,19 +1382,21 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }
             if (!hasMacItems) {
-                // Index 0: macOS Finder Icon (uniform 36dp matching work_navbar_item_icon_width_height)
+                // Index 0: macOS Finder Icon (uniform 36dp + live active indicator dot when Material Files runs)
                 FinderDockIcon finderBtn = new FinderDockIcon(ctx);
+                sFinderDockIcon = finderBtn;
                 finderBtn.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
-                LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36));
+                LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 40));
                 fLp.gravity = Gravity.CENTER_VERTICAL;
                 fLp.setMarginEnd(dp(ctx, 8));
                 finderBtn.setOnClickListener(v -> launchFinder(ctx));
+                attachDockHoverPolish(finderBtn, "Finder");
                 dg.addView(finderBtn, 0, fLp);
 
                 // Index 1: macOS Launchpad Icon (uniform 36dp)
                 LaunchpadDockIcon lpBtn = new LaunchpadDockIcon(ctx);
                 lpBtn.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
-                LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36));
+                LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 40));
                 btnLp.gravity = Gravity.CENTER_VERTICAL;
                 btnLp.setMarginEnd(dp(ctx, 8));
                 lpBtn.setOnClickListener(v -> {
@@ -1228,12 +1409,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         ctx.startActivity(intent);
                     } catch (Throwable ignored) {}
                 });
+                attachDockHoverPolish(lpBtn, "Launchpad");
                 dg.addView(lpBtn, 1, btnLp);
 
                 // Index 2: Translucent macOS Dock glass divider
                 View div = new View(ctx);
                 div.setTag(TAG_MACOS_DOCK_ITEM, Boolean.TRUE);
-                div.setBackgroundColor(Color.parseColor("#45FFFFFF"));
+                div.setBackgroundColor(Color.parseColor(dark ? "#42FFFFFF" : "#2E000000"));
                 LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, 26));
                 divLp.gravity = Gravity.CENTER_VERTICAL;
                 divLp.setMarginEnd(dp(ctx, 8));
@@ -1370,7 +1552,8 @@ public class MainHook implements IXposedHookLoadPackage {
             if (swipeRefresh != null) swipeRefresh.setBackgroundColor(canvasBg);
             if (recycler != null) {
                 recycler.setBackgroundColor(canvasBg);
-                recycler.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 16));
+                recycler.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 30));
+                if (recycler instanceof ViewGroup) ((ViewGroup) recycler).setClipToPadding(false);
             }
 
             // 2. Flat Nautilus Headerbar + hairline bottom divider
@@ -1389,6 +1572,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 tb.setMinimumHeight(dp(ctx, 44));
                 tb.setPadding(dp(ctx, 6), 0, dp(ctx, 6), 0);
+
+                // Hide the vertically clipped subtitle in the 44dp headerbar and mirror it into the Finder Status Bar
+                installFinderBottomStatusBar(ctx, tb, scrollFrame, swipeRefresh, dark);
 
                 // Inject Nautilus desktop action pills [ < (Up) | + (New) | Grid/List ] into Toolbar once
                 if (tb.findViewWithTag(TAG_MF_HEADER_CONTROLS) == null) {
@@ -1609,6 +1795,36 @@ public class MainHook implements IXposedHookLoadPackage {
                 });
             }
         } catch (Throwable ignored) {}
+
+        // 0b2. Intercept Toolbar.setSubtitle in PC Mode so the 44dp Nautilus headerbar stays
+        //      clean single-line and live item count flows directly into the Finder Bottom Status Bar.
+        try {
+            Class<?> tbCls = XposedHelpers.findClassIfExists("androidx.appcompat.widget.Toolbar", cl);
+            if (tbCls != null) {
+                XposedHelpers.findAndHookMethod(tbCls, "setSubtitle", CharSequence.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            View v = (View) param.thisObject;
+                            if (v == null || !isPcMode(v.getContext())) return;
+                            CharSequence cs = (CharSequence) param.args[0];
+                            String txt = (cs != null) ? cs.toString().trim() : "";
+                            if (!txt.isEmpty()) {
+                                sLastMfSubtitle = txt;
+                                TextView sb = sFinderStatusBar;
+                                if (sb != null) {
+                                    sb.post(() -> sb.setText(buildFinderStatusText(sLastMfSubtitle, formatAvailableStorageGb())));
+                                }
+                            }
+                            param.args[0] = null;
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked Toolbar.setSubtitle (clean 44dp headerbar -> Finder Status Bar)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " Toolbar.setSubtitle hook err: " + t);
+        }
 
         // 0c. Style BreadcrumbLayout segments as Nautilus GTK4 Pathbar Pills (PC Mode only)
         try {
@@ -2084,7 +2300,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** Crisp vector macOS Finder icon (squircle blue/silver split face with iconic smile). */
+    /** Crisp vector macOS Finder icon (squircle blue/silver split face + live running dot). */
     private static class FinderDockIcon extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2092,6 +2308,7 @@ public class MainHook implements IXposedHookLoadPackage {
         private final Path clipPath = new Path();
         private final Path rightFace = new Path();
         private final Path smilePath = new Path();
+        private boolean running = false;
 
         FinderDockIcon(Context c) {
             super(c);
@@ -2100,13 +2317,22 @@ public class MainHook implements IXposedHookLoadPackage {
             strokeP.setStrokeJoin(Paint.Join.ROUND);
         }
 
+        void setRunning(boolean isRunning) {
+            if (this.running != isRunning) {
+                this.running = isRunning;
+                postInvalidate();
+            }
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
-            float pad = Math.min(w, h) * 0.06f;
-            float s = Math.min(w, h) - 2f * pad;
+            float dotReserve = h * 0.11f;
+            float iconH = h - dotReserve;
+            float pad = Math.min(w, iconH) * 0.05f;
+            float s = Math.min(w, iconH) - 2f * pad;
             float ox = (w - s) / 2f;
-            float oy = (h - s) / 2f;
+            float oy = (iconH - s) / 2f;
             float cr = s * 0.23f;
 
             bgRect.set(ox, oy, ox + s, oy + s);
@@ -2166,7 +2392,331 @@ public class MainHook implements IXposedHookLoadPackage {
             strokeP.setColor(Color.parseColor("#44FFFFFF"));
             strokeP.setStrokeWidth(Math.max(1f, s * 0.024f));
             canvas.drawRoundRect(bgRect, cr, cr, strokeP);
+
+            // Active macOS Dock indicator dot beneath Finder when Material Files is running
+            if (running) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(isDarkTheme(getContext()) ? Color.parseColor("#E6FFFFFF") : Color.parseColor("#CC1D1D1F"));
+                float dotR = Math.max(2f, w * 0.055f);
+                canvas.drawCircle(w / 2f, h - dotR - 1f, dotR, p);
+            }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // v2.4.0 Helpers: Unfocused Traffic Lights, Hover Glyphs, Sequoia Tiling,
+    // Dock Hover Polish, and Finder Bottom Status Bar
+    // -------------------------------------------------------------------------
+
+    private static void applyTrafficLightDrawable(View v, TrafficLightDrawable drawable) {
+        if (v == null || drawable == null) return;
+        v.setAlpha(1f);
+        if (v instanceof ImageView) {
+            ImageView iv = (ImageView) v;
+            iv.setImageTintList(null);
+            iv.setImageDrawable(drawable);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            iv.setBackground(null);
+        } else if (v instanceof ViewGroup) {
+            v.setBackground(null);
+            ViewGroup vg = (ViewGroup) v;
+            boolean applied = false;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View ch = vg.getChildAt(i);
+                if (ch instanceof ImageView) {
+                    ImageView iv = (ImageView) ch;
+                    iv.setAlpha(1f);
+                    iv.setImageTintList(null);
+                    iv.setImageDrawable(drawable);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setBackground(null);
+                    applied = true;
+                }
+            }
+            if (!applied) v.setBackground(drawable);
+        } else {
+            v.setBackground(drawable);
+        }
+    }
+
+    private void updateCaptionDecorState(View rootView, Object windowDecoration, boolean focused) {
+        LinearLayout cap = findCaptionLinearLayout(rootView);
+        if (cap == null) return;
+        if (windowDecoration != null) {
+            cap.setTag(TAG_WIN_DECOR_REF, new WeakReference<>(windowDecoration));
+        }
+        Object groupObj = cap.getTag(TAG_TRAFFIC_GROUP);
+        Object viewsObj = cap.getTag(TAG_TRAFFIC_VIEWS);
+        if (groupObj instanceof TrafficLightDrawable[]) {
+            TrafficLightDrawable[] group = (TrafficLightDrawable[]) groupObj;
+            boolean dark = isDarkTheme(cap.getContext());
+            for (int i = 0; i < group.length; i++) {
+                group[i].setFocused(focused);
+                group[i].setDark(dark);
+                if (viewsObj instanceof View[] && i < ((View[]) viewsObj).length) {
+                    applyTrafficLightDrawable(((View[]) viewsObj)[i], group[i]);
+                }
+            }
+        }
+    }
+
+    private boolean showSequoiaTilingMenu(LinearLayout caption, View anchor) {
+        try {
+            Object refObj = caption.getTag(TAG_WIN_DECOR_REF);
+            Object wd = (refObj instanceof WeakReference<?>) ? ((WeakReference<?>) refObj).get() : null;
+            if (wd == null) return false;
+            Context ctx = anchor.getContext();
+            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int sw = dm.widthPixels;
+            int sh = dm.heightPixels;
+            boolean portrait = sh > sw;
+            int topBar = dp(ctx, 30);
+            int dockH = dp(ctx, 56);
+            int safeH = Math.max(dp(ctx, 320), sh - topBar - dockH);
+
+            PopupMenu pm = new PopupMenu(ctx, anchor);
+            if (portrait) {
+                pm.getMenu().add(0, 1, 0, "Tile Top Half");
+                pm.getMenu().add(0, 2, 1, "Tile Bottom Half");
+            } else {
+                pm.getMenu().add(0, 1, 0, "Tile Left Half");
+                pm.getMenu().add(0, 2, 1, "Tile Right Half");
+            }
+            pm.getMenu().add(0, 3, 2, "Fill Safe Desktop");
+            pm.getMenu().add(0, 4, 3, "Center Window");
+            pm.setOnMenuItemClickListener(item -> {
+                Rect target;
+                int id = item.getItemId();
+                int gap = dp(ctx, 8);
+                if (id == 1) {
+                    target = portrait
+                            ? new Rect(gap, topBar + gap, sw - gap, topBar + safeH / 2 - gap / 2)
+                            : new Rect(gap, topBar + gap, sw / 2 - gap / 2, topBar + safeH - gap);
+                } else if (id == 2) {
+                    target = portrait
+                            ? new Rect(gap, topBar + safeH / 2 + gap / 2, sw - gap, topBar + safeH - gap)
+                            : new Rect(sw / 2 + gap / 2, topBar + gap, sw - gap, topBar + safeH - gap);
+                } else if (id == 3) {
+                    target = new Rect(gap, topBar + gap, sw - gap, topBar + safeH - gap);
+                } else {
+                    int cw = (int) (sw * (portrait ? 0.88f : 0.68f));
+                    int ch = (int) (safeH * (portrait ? 0.66f : 0.82f));
+                    int l = (sw - cw) / 2;
+                    int t = topBar + (safeH - ch) / 2;
+                    target = new Rect(l, t, l + cw, t + ch);
+                }
+                applyTaskBoundsViaShell(wd, target);
+                return true;
+            });
+            pm.show();
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " Sequoia tiling menu err: " + t);
+            return false;
+        }
+    }
+
+    private void applyTaskBoundsViaShell(Object windowDecoration, Rect bounds) {
+        try {
+            Object taskInfo = XposedHelpers.getObjectField(windowDecoration, "mTaskInfo");
+            Object organizer = XposedHelpers.getObjectField(windowDecoration, "mTaskOrganizer");
+            if (taskInfo == null || organizer == null) return;
+            Object token = XposedHelpers.getObjectField(taskInfo, "token");
+            if (token == null) return;
+            Class<?> wctCls = XposedHelpers.findClass("android.window.WindowContainerTransaction", organizer.getClass().getClassLoader());
+            Object wct = XposedHelpers.newInstance(wctCls);
+            XposedHelpers.callMethod(wct, "setWindowingMode", token, 5 /* WINDOWING_MODE_FREEFORM */);
+            XposedHelpers.callMethod(wct, "setBounds", token, bounds);
+            XposedHelpers.callMethod(organizer, "applyTransaction", wct);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " applyTaskBoundsViaShell err: " + t);
+        }
+    }
+
+    private static void attachDockHoverPolish(View item, String tooltip) {
+        if (item == null) return;
+        if (!TextUtils.isEmpty(tooltip)) {
+            item.setTooltipText(tooltip);
+        }
+        if (Boolean.TRUE.equals(item.getTag(TAG_DOCK_HOVER_DONE))) return;
+        item.setTag(TAG_DOCK_HOVER_DONE, Boolean.TRUE);
+        item.setOnHoverListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_HOVER_ENTER) {
+                v.animate().scaleX(1.15f).scaleY(1.15f).translationY(-dp(v.getContext(), 3)).setDuration(110).start();
+            } else if (act == MotionEvent.ACTION_HOVER_EXIT) {
+                v.animate().scaleX(1.0f).scaleY(1.0f).translationY(0f).setDuration(110).start();
+            }
+            return false;
+        });
+    }
+
+    private static String formatAvailableStorageGb() {
+        try {
+            StatFs sf = new StatFs("/storage/emulated/0");
+            long availBytes = sf.getAvailableBytes();
+            double gb = availBytes / (1000.0 * 1000.0 * 1000.0);
+            if (gb >= 100.0) return String.format(Locale.US, "%.0f GB tersedia", gb);
+            return String.format(Locale.US, "%.1f GB tersedia", gb);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void installFinderBottomStatusBar(Context ctx, ViewGroup toolbar, View scrollFrame, View swipeRefresh, boolean dark) {
+        try {
+            // Clear any already-set subtitle on the 44dp Nautilus headerbar
+            try {
+                Object sub = XposedHelpers.callMethod(toolbar, "getSubtitle");
+                if (sub != null && sub.toString().trim().length() > 0) {
+                    sLastMfSubtitle = sub.toString().trim();
+                }
+                XposedHelpers.callMethod(toolbar, "setSubtitle", new Class<?>[]{CharSequence.class}, (Object) null);
+            } catch (Throwable ignored) {}
+
+            // Attach strictly inside FrameLayout scrollFrame (bottom-pinned 24dp) so it NEVER fills a CoordinatorLayout
+            ViewGroup host = null;
+            if (scrollFrame instanceof FrameLayout) {
+                host = (FrameLayout) scrollFrame;
+            } else if (swipeRefresh != null && swipeRefresh.getParent() instanceof FrameLayout) {
+                host = (FrameLayout) swipeRefresh.getParent();
+            }
+            if (host == null) return;
+
+            TextView statusBar = (TextView) host.findViewWithTag(TAG_MF_STATUS_BAR);
+            int barH = dp(ctx, 24);
+            if (statusBar == null) {
+                statusBar = new TextView(ctx);
+                statusBar.setTag(TAG_MF_STATUS_BAR);
+                statusBar.setGravity(Gravity.CENTER);
+                statusBar.setSingleLine(true);
+                statusBar.setEllipsize(TextUtils.TruncateAt.END);
+                statusBar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                statusBar.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+                statusBar.setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0);
+                FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, barH, Gravity.BOTTOM);
+                host.addView(statusBar, flp);
+            }
+            sFinderStatusBar = statusBar;
+
+            int bg = dark ? Color.parseColor("#FF1B1D20") : Color.parseColor("#FFF6F7F9");
+            int line = dark ? Color.parseColor("#1DFFFFFF") : Color.parseColor("#16000000");
+            GradientDrawable borderLayer = new GradientDrawable();
+            borderLayer.setColor(line);
+            GradientDrawable fillLayer = new GradientDrawable();
+            fillLayer.setColor(bg);
+            LayerDrawable topBorderBg = new LayerDrawable(new Drawable[]{borderLayer, fillLayer});
+            topBorderBg.setLayerInset(1, 0, Math.max(1, dp(ctx, 1)), 0, 0);
+            statusBar.setBackground(topBorderBg);
+            statusBar.setTextColor(dark ? Color.parseColor("#99FFFFFF") : Color.parseColor("#99000000"));
+            statusBar.setText(buildFinderStatusText(sLastMfSubtitle, formatAvailableStorageGb()));
+            statusBar.bringToFront();
+        } catch (Throwable ignored) {}
+    }
+
+    private static String buildFinderStatusText(CharSequence countText, String freeSpace) {
+        String c = (countText != null) ? countText.toString().trim() : "";
+        if (!c.isEmpty() && !freeSpace.isEmpty()) return c + "  ·  " + freeSpace;
+        return !c.isEmpty() ? c : freeSpace;
+    }
+
+    /** macOS Sequoia vector Traffic Light button supporting focused, unfocused gray, and hover glyphs. */
+    private static class TrafficLightDrawable extends Drawable {
+        static final int KIND_CLOSE = 0;
+        static final int KIND_MIN = 1;
+        static final int KIND_MAX = 2;
+
+        private final Context ctx;
+        private final int kind;
+        private boolean focused = true;
+        private boolean hovered = false;
+        private boolean dark;
+        private final Paint fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glyphP = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        TrafficLightDrawable(Context ctx, int kind, boolean dark) {
+            this.ctx = ctx;
+            this.kind = kind;
+            this.dark = dark;
+            strokeP.setStyle(Paint.Style.STROKE);
+            glyphP.setStyle(Paint.Style.STROKE);
+            glyphP.setStrokeCap(Paint.Cap.ROUND);
+            glyphP.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setFocused(boolean f) {
+            if (this.focused != f) {
+                this.focused = f;
+                invalidateSelf();
+            }
+        }
+
+        void setHovered(boolean h) {
+            if (this.hovered != h) {
+                this.hovered = h;
+                invalidateSelf();
+            }
+        }
+
+        void setDark(boolean d) {
+            if (this.dark != d) {
+                this.dark = d;
+                invalidateSelf();
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float r = Math.min(dp(ctx, 6.4f), Math.min(b.width(), b.height()) * 0.31f);
+
+            boolean activeColor = focused || hovered;
+            int fillColor;
+            if (!activeColor) {
+                fillColor = dark ? Color.parseColor("#FF58585D") : Color.parseColor("#FFC8C8CE");
+            } else if (kind == KIND_CLOSE) {
+                fillColor = Color.parseColor("#FFFF5F57");
+            } else if (kind == KIND_MIN) {
+                fillColor = Color.parseColor("#FFFEBC2E");
+            } else {
+                fillColor = Color.parseColor("#FF28C840");
+            }
+
+            fillP.setColor(fillColor);
+            canvas.drawCircle(cx, cy, r, fillP);
+
+            strokeP.setStrokeWidth(Math.max(1f, r * 0.11f));
+            strokeP.setColor(activeColor ? Color.parseColor("#2A000000") : Color.parseColor("#1F000000"));
+            canvas.drawCircle(cx, cy, r - strokeP.getStrokeWidth() * 0.5f, strokeP);
+
+            if (hovered) {
+                float d = r * 0.43f;
+                glyphP.setStrokeWidth(Math.max(1.4f, r * 0.21f));
+                if (kind == KIND_CLOSE) {
+                    glyphP.setColor(Color.parseColor("#B54D0000"));
+                    canvas.drawLine(cx - d, cy - d, cx + d, cy + d, glyphP);
+                    canvas.drawLine(cx + d, cy - d, cx - d, cy + d, glyphP);
+                } else if (kind == KIND_MIN) {
+                    glyphP.setColor(Color.parseColor("#B56E4200"));
+                    canvas.drawLine(cx - d * 1.15f, cy, cx + d * 1.15f, cy, glyphP);
+                } else {
+                    glyphP.setColor(Color.parseColor("#B5004D00"));
+                    canvas.drawLine(cx - d, cy + d, cx + d, cy - d, glyphP);
+                    canvas.drawLine(cx - d * 0.2f, cy - d, cx + d, cy - d, glyphP);
+                    canvas.drawLine(cx + d, cy - d, cx + d, cy + d * 0.2f, glyphP);
+                    canvas.drawLine(cx - d, cy - d * 0.2f, cx - d, cy + d, glyphP);
+                    canvas.drawLine(cx - d, cy + d, cx + d * 0.2f, cy + d, glyphP);
+                }
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     /** Crisp 9-tile macOS Sequoia Launchpad icon drawn on Canvas. */
@@ -2184,10 +2734,12 @@ public class MainHook implements IXposedHookLoadPackage {
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
-            float pad = Math.min(w, h) * 0.06f;
-            float s = Math.min(w, h) - 2f * pad;
+            float dotReserve = h * 0.11f;
+            float iconH = h - dotReserve;
+            float pad = Math.min(w, iconH) * 0.05f;
+            float s = Math.min(w, iconH) - 2f * pad;
             float ox = (w - s) / 2f;
-            float oy = (h - s) / 2f;
+            float oy = (iconH - s) / 2f;
             rf.set(ox, oy, ox + s, oy + s);
             p.setStyle(Paint.Style.FILL);
             p.setColor(Color.parseColor("#E624262E"));
