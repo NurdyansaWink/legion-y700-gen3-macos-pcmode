@@ -89,6 +89,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ACTION_TOGGLE_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_TOGGLE_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
+    private static final String ACTION_REFRESH_DOCK_BLUR = "com.legion.macos.hook.ACTION_REFRESH_DOCK_BLUR";
     private static final String ACTION_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
     private static final String ACTION_SYNC_DESKTOP_ICON_SIZE = "com.legion.macos.menubar.ACTION_SYNC_DESKTOP_ICON_SIZE";
     private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
@@ -108,6 +109,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int TAG_MF_CTX_MENU_WIRED = 0x5A4D0028;
     private static final int TAG_DESKTOP_MENU_ADDED = 0x5A4D0029;
     private static final int TAG_DESKTOP_BUBBLE_RESIZING = 0x5A4D002A;
+    private static final int TAG_DOCK_BG_STATE = 0x5A4D002B;
 
     private static volatile WeakReference<Activity> sDesktopLauncherRef = null;
     private static volatile boolean sDesktopBridgeRegistered = false;
@@ -134,24 +136,24 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.0: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.7.1: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.0: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.7.1: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.7.1: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
             return;
         }
         if (PKG_DESKTOP_LAUNCHER.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.0: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
+            XposedBridge.log(TAG + " v2.7.1: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
             hookDesktopLauncher(lpparam.classLoader);
         }
     }
@@ -1304,11 +1306,36 @@ public class MainHook implements IXposedHookLoadPackage {
             filter.addAction(ACTION_TOGGLE_PC_QUICK_PANEL);
             filter.addAction(ACTION_TOGGLE_PC_NOTIF_PANEL);
             filter.addAction(ACTION_EXIT_PC_MODE);
+            filter.addAction(ACTION_REFRESH_DOCK_BLUR);
             BroadcastReceiver rx = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent intent) {
                     if (intent == null) return;
                     final String act = intent.getAction();
+                    if (ACTION_REFRESH_DOCK_BLUR.equals(act)) {
+                        final float wantHz = intent.getFloatExtra("hz", -1f);
+                        final int wantBlurOff = intent.getIntExtra("disable_blur", -1);
+                        new Handler(Looper.getMainLooper()).post(() -> {
+                            try {
+                                if (wantHz >= 60f && wantHz <= 165f) {
+                                    Settings.System.putFloat(appCtx.getContentResolver(), "peak_refresh_rate", wantHz);
+                                    Settings.System.putFloat(appCtx.getContentResolver(), "min_refresh_rate", 60.0f);
+                                    Settings.System.putInt(appCtx.getContentResolver(), "user_refresh_rate", Math.round(wantHz));
+                                }
+                                if (wantBlurOff == 0 || wantBlurOff == 1) {
+                                    Settings.Global.putInt(appCtx.getContentResolver(), "disable_window_blurs", wantBlurOff);
+                                }
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + ": applyPcPowerProfile in SystemUI err: " + t);
+                            }
+                            View dock = sWorkNavDock;
+                            if (dock != null && dock.isAttachedToWindow()) {
+                                dock.setTag(TAG_DOCK_BG_STATE, null);
+                                applyFloatingGlassDock(dock.getContext(), dock);
+                            }
+                        });
+                        return;
+                    }
                     if (!ACTION_EXIT_PC_MODE.equals(act) && !isPcMode(appCtx)) return;
                     new Handler(Looper.getMainLooper()).post(() -> {
                         try {
@@ -1570,19 +1597,40 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    private static boolean isWindowBlurEnabled(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(), "disable_window_blurs", 0) == 0;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     private void applyFloatingGlassDock(Context ctx, View dock) {
         boolean dark = isDarkTheme(ctx);
-        GradientDrawable pill = new GradientDrawable();
-        pill.setColor(Color.parseColor(dark ? "#7A181A22" : "#9CF2F4FA"));
-        pill.setCornerRadius(dp(ctx, 20));
-        pill.setStroke(Math.max(1, dp(ctx, 1)), Color.parseColor(dark ? "#54FFFFFF" : "#55FFFFFF"));
-        dock.setBackground(pill);
-        dock.setElevation(dp(ctx, 14));
-        dock.setPadding(dp(ctx, 12), dp(ctx, 3), dp(ctx, 12), dp(ctx, 3));
+        boolean blurOn = isWindowBlurEnabled(ctx);
+        int wantState = (dark ? 2 : 0) | (blurOn ? 1 : 0);
+        Object curState = dock.getTag(TAG_DOCK_BG_STATE);
+        // Only recreate Dock background/blur when theme or blur-power state actually changes (eliminates SurfaceFlinger churn)
+        if (!Integer.valueOf(wantState).equals(curState) || dock.getBackground() == null) {
+            GradientDrawable pill = new GradientDrawable();
+            if (blurOn) {
+                pill.setColor(Color.parseColor(dark ? "#7A181A22" : "#9CF2F4FA"));
+            } else {
+                // Eco mode: crisp translucent glass with zero GPU Kawase blur cost
+                pill.setColor(Color.parseColor(dark ? "#D6181A22" : "#E8F2F4FA"));
+            }
+            pill.setCornerRadius(dp(ctx, 20));
+            pill.setStroke(Math.max(1, dp(ctx, 1)), Color.parseColor(dark ? "#54FFFFFF" : "#55FFFFFF"));
+            dock.setBackground(pill);
+            dock.setElevation(dp(ctx, 14));
+            dock.setPadding(dp(ctx, 12), dp(ctx, 3), dp(ctx, 12), dp(ctx, 3));
+            dock.setTag(TAG_DOCK_BG_STATE, Integer.valueOf(wantState));
 
-        // Upgrade Floating Dock pill to real Adreno 750 BackgroundBlurDrawable once attached to Window
-        dock.post(() -> applyDockHardwareBlur(ctx, dock, dark));
-        dock.postDelayed(() -> applyDockHardwareBlur(ctx, dock, dark), 350);
+            if (blurOn) {
+                dock.post(() -> applyDockHardwareBlur(ctx, dock, dark, wantState));
+            }
+        }
 
         if (dock instanceof LinearLayout) {
             LinearLayout dg = (LinearLayout) dock;
@@ -1804,8 +1852,11 @@ public class MainHook implements IXposedHookLoadPackage {
         return false;
     }
 
-    private void applyDockHardwareBlur(Context ctx, View dock, boolean dark) {
+    private void applyDockHardwareBlur(Context ctx, View dock, boolean dark, int expectedState) {
         if (dock == null || !dock.isAttachedToWindow()) return;
+        if (!isWindowBlurEnabled(ctx)) return;
+        if (!Integer.valueOf(expectedState).equals(dock.getTag(TAG_DOCK_BG_STATE))) return;
+        if (dock.getBackground() instanceof LayerDrawable) return; // Already upgraded for this state
         try {
             Object vri = XposedHelpers.callMethod(dock, "getViewRootImpl");
             if (vri == null) return;

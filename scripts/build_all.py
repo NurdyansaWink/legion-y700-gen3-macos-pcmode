@@ -25,9 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 
-MODULE_VERSION = "v1.4.2"
-HOOK_VERSION = "v2.7.0"
-MENUBAR_VERSION = "v2.5.0"
+MODULE_VERSION = "v1.5.0"
+HOOK_VERSION = "v2.7.1"
+MENUBAR_VERSION = "v2.6.0"
 
 
 def run(cmd: list[str]) -> str:

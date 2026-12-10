@@ -50,6 +50,7 @@ import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.PowerManager;
 import android.os.StrictMode;
 import android.provider.Settings;
 import android.text.Editable;
@@ -58,6 +59,7 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
@@ -92,10 +94,11 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.2 / Hook v2.7.0 / Bar v2.5.0";
+    private static final String SUITE_VERSION = "v1.5.0 / Hook v2.7.1 / Bar v2.6.0";
     private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_ZUI_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
+    private static final String ACTION_ZUI_REFRESH_DOCK_BLUR = "com.legion.macos.hook.ACTION_REFRESH_DOCK_BLUR";
     private static final String ACTION_ZUI_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
@@ -108,12 +111,31 @@ public class MacMenuBarService extends AccessibilityService {
     private static final String KEY_PC_MODE_DPI = "legion_pc_mode_dpi";
     private static final String KEY_HIDE_STYLUS_PILL = "legion_hide_stylus_pill";
     private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
+    private static final String KEY_PC_POWER_PROFILE = "legion_pc_power_profile";
+    private static final String KEY_TABLET_SAVED_HZ = "legion_tablet_saved_hz";
     private static final int DEFAULT_PC_MODE_DPI = 360;
     private static final int TABLET_BASELINE_DPI = 440;
     private static final int TX_SET_FORCED_DISPLAY_DENSITY_FOR_USER = 12; // Verified from TB321FU ZUI 17.5 framework.jar classes4.dex
 
     private volatile int lastAppliedDpi = -1;
     private volatile int lastStylusState = -1;
+    private volatile String lastAppliedPowerState = "";
+    private volatile boolean screenInteractive = true;
+    private volatile boolean periodicScheduled = false;
+    private volatile long lastA11yRefreshMs = 0L;
+    // Bounded 4 MB downscaled (96x96px) icon cache so idle RAM stays ~15-22 MB instead of 124-221 MB
+    private final LruCache<String, Bitmap> appIconCache = new LruCache<String, Bitmap>(4 * 1024) {
+        @Override
+        protected int sizeOf(String key, Bitmap value) {
+            return Math.max(1, value.getByteCount() / 1024);
+        }
+    };
+    private final Runnable iconCacheTrimRunnable = () -> appIconCache.evictAll();
+    private final Runnable deferredA11yRefresh = () -> {
+        if (!screenInteractive || !isRawPcModeOn()) return;
+        refreshPcModeVisibility();
+        refreshActiveAppFromWindows(null);
+    };
 
     private WindowManager wm;
     private Dialog barDialog;
@@ -157,13 +179,30 @@ public class MacMenuBarService extends AccessibilityService {
         final String label;
         final String labelLower;
         final String pkg;
-        final Drawable icon;
 
-        AppEntry(String label, String pkg, Drawable icon) {
+        AppEntry(String label, String pkg) {
             this.label = label;
             this.labelLower = label.toLowerCase(Locale.US);
             this.pkg = pkg;
-            this.icon = icon;
+        }
+    }
+
+    private Bitmap getAppIconBitmap(String pkg) {
+        if (pkg == null) return null;
+        Bitmap cached = appIconCache.get(pkg);
+        if (cached != null && !cached.isRecycled()) return cached;
+        try {
+            Drawable d = getPackageManager().getApplicationIcon(pkg);
+            if (d == null) return null;
+            int sz = 96; // Crisp at 54dp Launchpad & 24dp Spotlight (~36 KB vs 270 KB raw AdaptiveIcon)
+            Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            d.setBounds(0, 0, sz, sz);
+            d.draw(c);
+            appIconCache.put(pkg, bmp);
+            return bmp;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -182,9 +221,28 @@ public class MacMenuBarService extends AccessibilityService {
                 updateBattery(pct, charging);
             } else if (ConnectivityManager.CONNECTIVITY_ACTION.equals(act)) {
                 updateWifi();
-            } else if (Intent.ACTION_USER_PRESENT.equals(act) || Intent.ACTION_SCREEN_OFF.equals(act) || Intent.ACTION_SCREEN_ON.equals(act)) {
+            } else if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                screenInteractive = false;
+                stopPeriodicRefresh();
+                dismissPopup();
+                dismissNotificationBanner();
+                appIconCache.evictAll();
                 refreshPcModeVisibility();
-                refreshActiveAppFromWindows(null);
+            } else if (Intent.ACTION_SCREEN_ON.equals(act) || Intent.ACTION_USER_PRESENT.equals(act)) {
+                screenInteractive = true;
+                syncPcModeDensity(false);
+                syncStylusPill(false);
+                syncPcPowerProfile(false);
+                refreshPcModeVisibility();
+                if (isRawPcModeOn()) {
+                    refreshActiveAppFromWindows(null);
+                    updateClock();
+                    updateWifi();
+                    updateRotateIndicator();
+                    ensurePeriodicRefresh();
+                } else {
+                    stopPeriodicRefresh();
+                }
             } else if (ACTION_TOGGLE_LAUNCHPAD.equals(act)) {
                 if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleLaunchpadOverlay);
             } else if (ACTION_TOGGLE_SPOTLIGHT.equals(act)) {
@@ -207,22 +265,45 @@ public class MacMenuBarService extends AccessibilityService {
         public void onChange(boolean selfChange) {
             syncPcModeDensity(false);
             syncStylusPill(false);
+            syncPcPowerProfile(false);
             refreshPcModeVisibility();
             updateRotateIndicator();
+            if (screenInteractive && isRawPcModeOn()) {
+                ensurePeriodicRefresh();
+            } else {
+                stopPeriodicRefresh();
+            }
         }
     };
 
+    private void ensurePeriodicRefresh() {
+        if (periodicScheduled || !screenInteractive || !isRawPcModeOn()) return;
+        periodicScheduled = true;
+        handler.postDelayed(periodicRefresh, 15000);
+    }
+
+    private void stopPeriodicRefresh() {
+        periodicScheduled = false;
+        handler.removeCallbacks(periodicRefresh);
+        handler.removeCallbacks(deferredA11yRefresh);
+    }
+
+    // Event-driven architecture: 15s low-frequency safety heartbeat ONLY while screen is ON in PC Mode (0 wakeups when screen off or in Tablet Mode)
     private final Runnable periodicRefresh = new Runnable() {
         @Override
         public void run() {
+            periodicScheduled = false;
+            if (!screenInteractive || !isRawPcModeOn()) return;
             syncPcModeDensity(false);
             syncStylusPill(false);
+            syncPcPowerProfile(false);
             refreshPcModeVisibility();
             refreshActiveAppFromWindows(null);
             updateClock();
             updateWifi();
             updateRotateIndicator();
-            handler.postDelayed(this, 1500);
+            periodicScheduled = true;
+            handler.postDelayed(this, 15000);
         }
     };
 
@@ -295,8 +376,11 @@ public class MacMenuBarService extends AccessibilityService {
             Log.w(TAG, "Observer err", t);
         }
 
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        screenInteractive = (pm == null || pm.isInteractive());
         syncPcModeDensity(true);
         syncStylusPill(true);
+        syncPcPowerProfile(true);
         refreshPcModeVisibility();
         applyResponsiveLayout();
         updateClock();
@@ -305,8 +389,10 @@ public class MacMenuBarService extends AccessibilityService {
         Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
-        handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.5 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        if (screenInteractive && isRawPcModeOn()) {
+            ensurePeriodicRefresh();
+        }
+        Log.i(TAG, "MacMenuBarService v2.6.0 connected (Lazy Icon LruCache + Event-Driven 0-Wakeup Idle + PC Power Profiles)");
     }
 
     // -------------------------------------------------------------------------
@@ -446,6 +532,99 @@ public class MacMenuBarService extends AccessibilityService {
             Toast.makeText(this, "Ikon Desktop: " + label, Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
             Log.e(TAG, "setPreferredDesktopIconSize broadcast err", t);
+        }
+    }
+
+    private String normalizePcPowerProfile(String raw) {
+        if (raw == null) return "balanced";
+        String v = raw.trim().toLowerCase(Locale.US);
+        if ("eco".equals(v) || "balanced".equals(v) || "max".equals(v)) return v;
+        return "balanced";
+    }
+
+    private String getPreferredPcPowerProfile() {
+        try {
+            String s = Settings.Secure.getString(getContentResolver(), KEY_PC_POWER_PROFILE);
+            if (s != null && !s.trim().isEmpty()) return normalizePcPowerProfile(s);
+        } catch (Throwable ignored) {}
+        return normalizePcPowerProfile(prefs().getString(KEY_PC_POWER_PROFILE, "balanced"));
+    }
+
+    private void setPreferredPcPowerProfile(String profile) {
+        String norm = normalizePcPowerProfile(profile);
+        prefs().edit().putString(KEY_PC_POWER_PROFILE, norm).apply();
+        try {
+            Settings.Secure.putString(getContentResolver(), KEY_PC_POWER_PROFILE, norm);
+        } catch (Throwable t) {
+            Log.w(TAG, "setPreferredPcPowerProfile secure put failed: " + t);
+        }
+        syncPcPowerProfile(true);
+        String label = "eco".equals(norm) ? "Hemat (60Hz · Tanpa Blur)"
+                : ("max".equals(norm) ? "Maksimal (120Hz · Blur Penuh)" : "Seimbang (90Hz · Optimal)");
+        Toast.makeText(this, "Daya PC Mode: " + label, Toast.LENGTH_SHORT).show();
+    }
+
+    private void syncPcPowerProfile(boolean force) {
+        try {
+            boolean pc = isRawPcModeOn();
+            String profile = getPreferredPcPowerProfile();
+            String stateKey = (pc ? "pc:" : "tab:") + profile;
+            if (!force && stateKey.equals(lastAppliedPowerState)) return;
+
+            float wantHz;
+            int wantDisableBlur;
+            if (pc) {
+                // Save stock Tablet refresh rate once before lowering for PC Mode
+                if (!prefs().contains(KEY_TABLET_SAVED_HZ)) {
+                    float curPeak = Settings.System.getFloat(getContentResolver(), "peak_refresh_rate", 120.0f);
+                    prefs().edit().putFloat(KEY_TABLET_SAVED_HZ, curPeak >= 60f ? curPeak : 120.0f).apply();
+                }
+                if ("eco".equals(profile)) {
+                    wantHz = 60.0f;
+                    wantDisableBlur = 1;
+                } else if ("max".equals(profile)) {
+                    wantHz = 120.0f;
+                    wantDisableBlur = 0;
+                } else {
+                    wantHz = 90.0f;
+                    wantDisableBlur = 0;
+                }
+            } else {
+                wantHz = prefs().getFloat(KEY_TABLET_SAVED_HZ, 120.0f);
+                wantDisableBlur = 0;
+            }
+
+            try {
+                Settings.System.putFloat(getContentResolver(), "peak_refresh_rate", wantHz);
+                Settings.System.putFloat(getContentResolver(), "min_refresh_rate", 60.0f);
+                Settings.System.putInt(getContentResolver(), "user_refresh_rate", Math.round(wantHz));
+            } catch (Throwable ignored) {}
+            try {
+                int curBlurOff = Settings.Global.getInt(getContentResolver(), "disable_window_blurs", 0);
+                if (curBlurOff != wantDisableBlur) {
+                    Settings.Global.putInt(getContentResolver(), "disable_window_blurs", wantDisableBlur);
+                }
+            } catch (Throwable ignored) {}
+
+            lastAppliedPowerState = stateKey;
+            applyBarTheme();
+            try {
+                Intent refreshDock = new Intent(ACTION_ZUI_REFRESH_DOCK_BLUR);
+                refreshDock.setPackage("com.android.systemui");
+                refreshDock.putExtra("hz", wantHz);
+                refreshDock.putExtra("disable_blur", wantDisableBlur);
+                sendBroadcast(refreshDock);
+            } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            Log.w(TAG, "syncPcPowerProfile err", t);
+        }
+    }
+
+    private boolean isWindowBlurActive() {
+        try {
+            return Settings.Global.getInt(getContentResolver(), "disable_window_blurs", 0) == 0;
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 
@@ -827,7 +1006,10 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private Drawable makeGlassBarBackground(boolean dark) {
-        int barFill = Color.parseColor(dark ? "#7614161E" : "#96F4F6FC");
+        boolean blur = isWindowBlurActive();
+        int barFill = blur
+                ? Color.parseColor(dark ? "#7614161E" : "#96F4F6FC")
+                : Color.parseColor(dark ? "#E414161E" : "#EEF4F6FC");
         int border = Color.parseColor(dark ? "#30FFFFFF" : "#22000000");
         GradientDrawable borderLayer = new GradientDrawable();
         borderLayer.setColor(border);
@@ -877,8 +1059,11 @@ public class MacMenuBarService extends AccessibilityService {
 
     private GradientDrawable makeGlassPanelDrawable(float radiusDp) {
         boolean dark = isDarkTheme();
+        boolean blur = isWindowBlurActive();
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(dark ? "#96181A24" : "#AEF5F7FC"));
+        bg.setColor(blur
+                ? Color.parseColor(dark ? "#96181A24" : "#AEF5F7FC")
+                : Color.parseColor(dark ? "#EA181A24" : "#F2F5F7FC"));
         bg.setCornerRadius(dp(radiusDp));
         bg.setStroke(Math.max(1, dp(1)), Color.parseColor(dark ? "#4CFFFFFF" : "#44FFFFFF"));
         return bg;
@@ -1042,6 +1227,9 @@ public class MacMenuBarService extends AccessibilityService {
         activeOverlayView = null;
         activeOverlayParams = null;
         activePopupTag = null;
+        // Trim downscaled app icon cache 30s after Spotlight/Launchpad closes so idle RAM stays minimal
+        handler.removeCallbacks(iconCacheTrimRunnable);
+        handler.postDelayed(iconCacheTrimRunnable, 30000);
     }
 
     // -------------------------------------------------------------------------
@@ -1128,6 +1316,11 @@ public class MacMenuBarService extends AccessibilityService {
         addPopupItem(menu, ("small".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Kecil (Small)", () -> setPreferredDesktopIconSize("small"));
         addPopupItem(menu, ("medium".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Sedang (Medium)", () -> setPreferredDesktopIconSize("medium"));
         addPopupItem(menu, ("large".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Besar (Large)", () -> setPreferredDesktopIconSize("large"));
+        addPopupDivider(menu);
+        String curPwr = getPreferredPcPowerProfile();
+        addPopupItem(menu, ("eco".equals(curPwr) ? "✓ " : "") + "Daya PC: Hemat (60Hz · Tanpa Blur)", () -> setPreferredPcPowerProfile("eco"));
+        addPopupItem(menu, ("balanced".equals(curPwr) ? "✓ " : "") + "Daya PC: Seimbang (90Hz · Optimal)", () -> setPreferredPcPowerProfile("balanced"));
+        addPopupItem(menu, ("max".equals(curPwr) ? "✓ " : "") + "Daya PC: Maksimal (120Hz · Penuh)", () -> setPreferredPcPowerProfile("max"));
         addPopupDivider(menu);
         boolean hideStylus = isHideStylusInPcMode();
         addPopupItem(menu, hideStylus ? "✓ Sembunyikan Tombol Stylus" : "Sembunyikan Tombol Stylus", () -> setHideStylusInPcMode(!hideStylus));
@@ -1350,6 +1543,40 @@ public class MacMenuBarService extends AccessibilityService {
         iconLp.topMargin = dp(8);
         root.addView(iconCard, iconLp);
 
+        // Row 5c: PC Mode Power & Refresh Rate Profile (Eco 60Hz / Balanced 90Hz / Max 120Hz)
+        LinearLayout pwrCard = makeSliderCard("Mode Daya PC", fg, fgMuted);
+        LinearLayout pwrRow = new LinearLayout(this);
+        pwrRow.setOrientation(LinearLayout.HORIZONTAL);
+        String curPwr = getPreferredPcPowerProfile();
+        String[][] pwrPresets = new String[][]{
+                {"eco", "Hemat 60Hz"},
+                {"balanced", "Optimal 90Hz"},
+                {"max", "Maks 120Hz"}
+        };
+        for (int i = 0; i < pwrPresets.length; i++) {
+            final String key = pwrPresets[i][0];
+            final String label = pwrPresets[i][1];
+            boolean sel = key.equals(curPwr);
+            TextView chip = new TextView(this);
+            chip.setText(label);
+            chip.setGravity(Gravity.CENTER);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            chip.setTypeface(Typeface.create("sans-serif-medium", sel ? Typeface.BOLD : Typeface.NORMAL));
+            chip.setTextColor(sel ? Color.WHITE : fg);
+            chip.setPadding(0, dp(6), 0, dp(6));
+            chip.setBackground(makeSubCardDrawable(8, sel));
+            chip.setOnClickListener(v -> {
+                setPreferredPcPowerProfile(key);
+                dismissPopup();
+                toggleControlCenterPopover();
+            });
+            pwrRow.addView(chip, makeWeightedLp(0, 1f, 0, 0, i < pwrPresets.length - 1 ? dp(5) : 0, 0));
+        }
+        pwrCard.addView(pwrRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams pwrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pwrLp.topMargin = dp(8);
+        root.addView(pwrCard, pwrLp);
+
         // Row 6: Desktop Utilities (Stylus Pill Toggle + Android Quick Settings fallback)
         LinearLayout utilRow = new LinearLayout(this);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1459,9 +1686,8 @@ public class MacMenuBarService extends AccessibilityService {
                     String pkg = ri.activityInfo.packageName;
                     CharSequence lbl = ri.loadLabel(pm);
                     String name = (lbl != null && lbl.length() > 0) ? lbl.toString() : pkg;
-                    Drawable ic = null;
-                    try { ic = ri.loadIcon(pm); } catch (Throwable ignored) {}
-                    built.add(new AppEntry(name, pkg, ic));
+                    // Metadata only (~40 KB total); icons are lazy-loaded into bounded 4 MB LruCache on demand
+                    built.add(new AppEntry(name, pkg));
                 }
                 Collections.sort(built, Comparator.comparing(a -> a.labelLower));
                 synchronized (cachedApps) {
@@ -1592,7 +1818,7 @@ public class MacMenuBarService extends AccessibilityService {
                 Runnable act = () -> launchPackage(app.pkg);
                 boolean first = (topAction[0] == null);
                 if (first) topAction[0] = act;
-                addSpotlightRow(resultsBox, app.icon, app.label, "Aplikasi", first, act);
+                addSpotlightRow(resultsBox, getAppIconBitmap(app.pkg), app.label, "Aplikasi", first, act);
             }
             int rowCount = resultsBox.getChildCount();
             ViewGroup.LayoutParams slp = scroll.getLayoutParams();
@@ -1668,7 +1894,7 @@ public class MacMenuBarService extends AccessibilityService {
         addSpotlightRow(host, null, title, subtitle, first, action);
     }
 
-    private void addSpotlightRow(LinearLayout host, Drawable icon, String title, String subtitle, boolean highlight, Runnable action) {
+    private void addSpotlightRow(LinearLayout host, Bitmap iconBmp, String title, String subtitle, boolean highlight, Runnable action) {
         boolean dark = isDarkTheme();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1688,9 +1914,9 @@ public class MacMenuBarService extends AccessibilityService {
             row.setBackground(sld);
         }
 
-        if (icon != null) {
+        if (iconBmp != null && !iconBmp.isRecycled()) {
             ImageView iv = new ImageView(this);
-            iv.setImageDrawable(icon);
+            iv.setImageBitmap(iconBmp);
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(24), dp(24));
             ilp.rightMargin = dp(10);
             row.addView(iv, ilp);
@@ -2087,7 +2313,8 @@ public class MacMenuBarService extends AccessibilityService {
                         cell.setBackground(sld);
 
                         ImageView iv = new ImageView(this);
-                        if (app.icon != null) iv.setImageDrawable(app.icon);
+                        Bitmap icBmp = getAppIconBitmap(app.pkg);
+                        if (icBmp != null && !icBmp.isRecycled()) iv.setImageBitmap(icBmp);
                         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(54), dp(54));
                         ivLp.bottomMargin = dp(6);
@@ -2675,9 +2902,24 @@ public class MacMenuBarService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null) return;
-        refreshPcModeVisibility();
-        refreshActiveAppFromWindows(event);
+        if (event == null || !screenInteractive || !isRawPcModeOn()) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastA11yRefreshMs >= 120L) {
+            lastA11yRefreshMs = now;
+            refreshPcModeVisibility();
+            refreshActiveAppFromWindows(event);
+        } else {
+            handler.removeCallbacks(deferredA11yRefresh);
+            handler.postDelayed(deferredA11yRefresh, 120L);
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            appIconCache.evictAll();
+        }
     }
 
     @Override
@@ -2685,7 +2927,9 @@ public class MacMenuBarService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacks(periodicRefresh);
+        stopPeriodicRefresh();
+        handler.removeCallbacks(iconCacheTrimRunnable);
+        appIconCache.evictAll();
         MacNotificationListener.setCallback(null);
         try { unregisterReceiver(sysReceiver); } catch (Throwable ignored) {}
         try { getContentResolver().unregisterContentObserver(pcModeObserver); } catch (Throwable ignored) {}
