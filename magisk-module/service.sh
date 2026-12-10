@@ -28,8 +28,11 @@ if pm path com.legion.macos.menubar >/dev/null 2>&1; then
     cmd notification allow_listener com.legion.macos.menubar/com.legion.macos.menubar.MacNotificationListener 0 >/dev/null 2>&1
 fi
 
-# 3. Ensure window blurs enabled and sync display density + stylus pill with PC Mode vs Tablet Mode
+# 3. Ensure window blurs enabled, apply selective non-game PC Mode Maximize unlock, and sync DPI + stylus pill
 settings put global disable_window_blurs 0 >/dev/null 2>&1
+if [ -f "$MODDIR/unlock_pcmode_windows.sh" ]; then
+    sh "$MODDIR/unlock_pcmode_windows.sh" >/dev/null 2>&1
+fi
 PC_MODE=$(settings get system zui_pc_mode)
 PC_DPI=$(settings get secure legion_pc_mode_dpi)
 case "$PC_DPI" in ""|null) PC_DPI=$(settings get system legion_pc_mode_dpi) ;; esac

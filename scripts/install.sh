@@ -121,6 +121,11 @@ elif ! echo \"\$CUR\" | grep -q \"\$SVC\"; then
 fi
 settings put secure accessibility_enabled 1
 cmd notification allow_listener com.legion.macos.menubar/com.legion.macos.menubar.MacNotificationListener 0 2>/dev/null || true
+if [ -f /data/adb/modules_update/zui_macos_pcmode/unlock_pcmode_windows.sh ]; then
+    sh /data/adb/modules_update/zui_macos_pcmode/unlock_pcmode_windows.sh 2>/dev/null || true
+elif [ -f /data/adb/modules/zui_macos_pcmode/unlock_pcmode_windows.sh ]; then
+    sh /data/adb/modules/zui_macos_pcmode/unlock_pcmode_windows.sh 2>/dev/null || true
+fi
 '"
 
 echo "[DONE] Installation complete."
