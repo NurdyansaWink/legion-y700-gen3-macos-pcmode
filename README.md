@@ -70,10 +70,10 @@ Captured directly from a Lenovo Legion Tab Y700 Gen 3 (`TB321FU`, `2560 × 1600`
 
 * **Portrait & 4-Way Rotation in PC Mode:** Removes ZUI's hardcoded `SCREEN_ORIENTATION_LANDSCAPE` lock in `DisplayContent.getOrientation` and `PcModeBlackAnimation.fixOrientation`, while preserving fullscreen landscape games and external DisplayPort monitors.
 * **macOS Traffic Lights, Hover Glyphs & Sequoia Window Tiling:** Moves `[Close, Minimize, Maximize]` to the left with synchronized hover glyphs (`×`, `−`, `⤢`), dimmed unfocused state, Freeform window defaults, preserved Traffic Lights when maximized, and a long-press Green button menu (`Tile Left/Right Half`, `Fill Safe Desktop`, `Center Window`) powered natively via WM Shell `WindowContainerTransaction`.
-* **Deduplicated Floating Glass Dock & Fullscreen Blurred Launchpad:** Uniform `36dp` icons centered in Landscape and Portrait, permanent **Finder** (live active dot, deduplicated against running Material Files), hover magnification (`1.15x`) + tooltips, and a **Launchpad** Dock icon opening a fullscreen GPU-blurred macOS app grid (`6` columns Landscape / `4` Portrait + top search pill).
-* **SurfaceFlinger GPU Blur, Spotlight, Control Center, Notification Banners & About Dialog (`MacMenuBarCompanion v2.3.0`):** Unlocks native Snapdragon 8 Gen 3 GPU background blur (`ro.surface_flinger.supports_background_blur=1`), adapts the Top Menu Bar automatically to Light/Dark themes, provides a blurred **Spotlight Search** modal (instant app search + inline math calculator + quick commands), a top-right **macOS Control Center** popover, PC-Mode-only top-right **macOS Notification Banners** + **Notification Center Drawer** (via `MacNotificationListener`), and an **About This Legion** hardware card. Physical keyboard shortcuts remain untouched (stock Android/Windows bindings).
+* **Deduplicated Floating Glass Dock & Fullscreen Blurred Launchpad:** Uniform `36dp` icons centered in Landscape and Portrait, permanent **Finder** (live active dot, deduplicated against running Material Files), native SystemUI `BackgroundBlurDrawable` frosted glass (`72px` blur + `1px` specular rim), hover magnification (`1.15x`) + tooltips, and a **Launchpad** Dock icon opening a fullscreen GPU-blurred macOS app grid (`6` columns Landscape / `4` Portrait + top search pill).
+* **True Scoped Frosted Glass Blur, Spotlight, Control Center, Notification Banners & About Dialog (`MacMenuBarCompanion v2.4.0`):** Unlocks native Snapdragon 8 Gen 3 SurfaceFlinger GPU blur (`ro.surface_flinger.supports_background_blur=1`) with true **scoped `Window.setBackgroundBlurRadius` (`64–88px`)** + `Theme_Translucent_NoTitleBar` + `1px` specular rims across the Top Menu Bar, all dropdown menus (`Apple`, `File`, `View`, `Window`), top-right **macOS Control Center**, PC-Mode-only **Notification Banners** & **Notification Center Drawer**, **Spotlight Search** modal, and **About This Legion** hardware card. Physical keyboard shortcuts remain untouched (stock Android/Windows bindings).
 * **Universal PC-Mode-Only Auto-DPI (`360 dpi` ↔ `440 dpi`) & Auto-Hide Stylus Pill:** Automatically switches display density to `360 dpi` (`1138 × 711dp`, `sw711dp`) and hides Lenovo's edge stylus pill (`pen_floating_all=0`) in PC Mode, then restores `440 dpi` and `pen_floating_all=1` in Tablet Mode. Uses public `IBinder.transact(12)` with `WRITE_SECURE_SETTINGS` (zero polling, zero lockscreen flicker, zero Xposed injection into user/banking apps).
-* **GNOME Nautilus / macOS Finder Layout + Quick Look & Right-Click Menu (`ZuiMacOSHook v2.5.0`, PC Mode Only):** Enables Material Files' native `PersistentDrawerLayout` (`206dp` split-pane left sidebar), clean single-line `44dp` headerbar with 4 vector buttons (`Up`, `New`, `Grid/List`, `Quick Look Eye`), GTK4-style Pathbar pills, hidden mobile FAB, `48 × 39dp` Sky-Blue 3D folders (`3-8` columns), `46dp` List View, bottom **Finder Status Bar** (`item count · available storage`), mouse **Right-Click Context Menu** (`BUTTON_SECONDARY`), and native **Quick Look** (`Spacebar` or Eye button) supporting images, native `PdfRenderer` PDFs, and monospace code/text previews. Reverts cleanly to stock Material Files in Tablet Mode.
+* **GNOME Nautilus / macOS Finder Layout + Frosted Glass Quick Look & Right-Click Menu (`ZuiMacOSHook v2.6.0`, PC Mode Only):** Enables Material Files' native `PersistentDrawerLayout` (`206dp` split-pane left sidebar), clean single-line `44dp` headerbar with 4 vector buttons (`Up`, `New`, `Grid/List`, `Quick Look Eye`), GTK4-style Pathbar pills, hidden mobile FAB, `48 × 39dp` Sky-Blue 3D folders (`3-8` columns), `46dp` List View, bottom **Finder Status Bar** (`item count · available storage`), mouse **Right-Click Context Menu** (`BUTTON_SECONDARY`), and dual-layer frosted glass **Quick Look** (`Spacebar` or Eye button) supporting images, native `PdfRenderer` PDFs, and monospace code/text previews. Reverts cleanly to stock Material Files in Tablet Mode.
 * **Typography & 18-State macOS Cursor Set:** Bundles 18 weights of the open-source **Inter** font family (`SIL OFL 1.1`) and 18 macOS vector pointer states (`arrow`, `hand`, `text`, `grab`, `grabbing`, 4 resize arrows, `all_scroll`, `crosshair`, `copy`, `alias`, `context_menu`, `nodrop`, `help`, `zoom_in`, `zoom_out`; `20/20` framework idmap).
 * **Play Integrity & Banking Friendly:** Xposed scope is restricted strictly to `system`, `com.android.systemui`, and `me.zhanghai.android.files`.
 
@@ -87,11 +87,11 @@ flowchart TD
     Boot --> Blur["system.prop: SurfaceFlinger GPU Blur (Adreno 750) + Inter Fonts"]
     Boot --> Guard["service.sh: RROs, NotificationListener, Boot DPI/Stylus Sync, Safe-Mode Guard"]
 
-    Hook["ZuiMacOSHook v2.5.0 (Vector / Xposed)"] --> WM["system_server: 4-Way PC Rotation, Freeform Default, Safe Bounds"]
-    Hook --> SysUI["com.android.systemui: Traffic Lights + Tiling, Deduped Hover Dock + Launchpad"]
-    Hook --> Finder["me.zhanghai.android.files: Nautilus Sidebar, Quick Look, Right-Click, Status Bar"]
+    Hook["ZuiMacOSHook v2.6.0 (Vector / Xposed)"] --> WM["system_server: 4-Way PC Rotation, Freeform Default, Safe Bounds"]
+    Hook --> SysUI["com.android.systemui: Traffic Lights + Tiling, Blurred Glass Dock + Launchpad"]
+    Hook --> Finder["me.zhanghai.android.files: Nautilus Sidebar, Glass Quick Look, Right-Click, Status Bar"]
 
-    Companion["MacMenuBarCompanion v2.3.0 (Accessibility + NotificationListener)"] --> Bar["Adaptive Menu Bar + Control Center + Spotlight + Launchpad + Notifications"]
+    Companion["MacMenuBarCompanion v2.4.0 (Accessibility + NotificationListener)"] --> Bar["Scoped Frosted Glass Menu Bar + Control Center + Spotlight + Launchpad + Notifications"]
     Companion --> DPI["Auto-DPI (360 <-> 440 dpi) & Auto-Hide Stylus Pill Observer"]
 ```
 
@@ -116,10 +116,10 @@ cd legion-y700-gen3-macos-pcmode
 
 1. Download these 3 files from **GitHub Releases** and verify `SHA256SUMS.txt`:
    * `zui_macos_pcmode_v1.4.0.zip`
-   * `ZuiMacOSHook_v2.5.0.apk`
-   * `MacMenuBarCompanion_v2.3.0.apk`
+   * `ZuiMacOSHook_v2.6.0.apk`
+   * `MacMenuBarCompanion_v2.4.0.apk`
 2. Open **Magisk Manager** → **Modules** → **Install from storage** → select `zui_macos_pcmode_v1.4.0.zip` (do not reboot yet).
-3. Install `ZuiMacOSHook_v2.5.0.apk` and `MacMenuBarCompanion_v2.3.0.apk`.
+3. Install `ZuiMacOSHook_v2.6.0.apk` and `MacMenuBarCompanion_v2.4.0.apk`.
 4. Open **Vector / LSPosed Manager** → enable **Legion macOS PC Hook** → select **ONLY** these 3 scopes:
    * `System Framework` (`system`)
    * `System UI` (`com.android.systemui`)
