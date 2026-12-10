@@ -1,6 +1,7 @@
 package com.legion.macos.hook;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +11,8 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.database.ContentObserver;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -21,12 +24,16 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.graphics.pdf.PdfRenderer;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.StatFs;
 import android.provider.Settings;
 import android.text.Editable;
@@ -35,22 +42,36 @@ import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.SurfaceControl;
 import android.view.SurfaceControlViewHost;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -73,12 +94,19 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int TAG_DOCK_HOVER_DONE = 0x5A4D000E;
     private static final int TAG_TRAFFIC_VIEWS = 0x5A4D000F;
     private static final int TAG_MF_STATUS_BAR = 0x5A4D0026;
+    private static final int TAG_MF_FILE_OBJ = 0x5A4D0027;
+    private static final int TAG_MF_CTX_MENU_WIRED = 0x5A4D0028;
 
     private static volatile Context sSysUiContext = null;
     private static volatile View sWorkNavDock = null;
     private static volatile FinderDockIcon sFinderDockIcon = null;
     private static volatile TextView sFinderStatusBar = null;
     private static volatile String sLastMfSubtitle = "";
+    private static volatile List<?> sCurrentMfFileItems = null;
+    private static volatile WeakReference<Object> sCurrentMfAdapterRef = null;
+    private static volatile WeakReference<Activity> sCurrentMfActivityRef = null;
+    private static volatile File sLastHoveredFile = null;
+    private static volatile Dialog sActiveQuickLookDialog = null;
     private static volatile boolean sPcObserverRegistered = false;
     private static volatile Class<?> sOvDesktopCls = null;
     private static volatile Class<?> sOvcPcModeUtilsCls = null;
@@ -86,19 +114,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.4.0: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.5.0: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.4.0: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.5.0: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.4.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder)");
+            XposedBridge.log(TAG + " v2.5.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1401,13 +1429,21 @@ public class MainHook implements IXposedHookLoadPackage {
                 btnLp.setMarginEnd(dp(ctx, 8));
                 lpBtn.setOnClickListener(v -> {
                     try {
-                        Intent intent = new Intent();
-                        intent.setComponent(new ComponentName(
-                                "com.zui.desktoplauncher",
-                                "com.zui.desktoplauncher.workmode.pcallapps.PcAllAppsActivity"));
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        ctx.startActivity(intent);
-                    } catch (Throwable ignored) {}
+                        // Prefer our fullscreen GPU-blurred macOS Launchpad in MacMenuBarCompanion v2.3.0+
+                        ctx.getPackageManager().getPackageInfo("com.legion.macos.menubar", 0);
+                        Intent b = new Intent("com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD");
+                        b.setPackage("com.legion.macos.menubar");
+                        ctx.sendBroadcast(b);
+                    } catch (Throwable fallback) {
+                        try {
+                            Intent intent = new Intent();
+                            intent.setComponent(new ComponentName(
+                                    "com.zui.desktoplauncher",
+                                    "com.zui.desktoplauncher.workmode.pcallapps.PcAllAppsActivity"));
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            ctx.startActivity(intent);
+                        } catch (Throwable ignored) {}
+                    }
                 });
                 attachDockHoverPolish(lpBtn, "Launchpad");
                 dg.addView(lpBtn, 1, btnLp);
@@ -1655,8 +1691,16 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     });
                     LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(btnSize, btnSize);
-                    vLp.setMarginEnd(dp(ctx, 2));
+                    vLp.setMarginEnd(gap);
                     bar.addView(viewBtn, vLp);
+
+                    // 4th Nautilus Desktop Button: macOS Quick Look (Eye preview icon)
+                    NautilusActionButton qlBtn = new NautilusActionButton(ctx, NautilusActionButton.TYPE_QUICKLOOK, dark);
+                    qlBtn.setContentDescription("Quick Look (Pratinjau Cepat)");
+                    qlBtn.setOnClickListener(v -> triggerQuickLookForActiveContext(ctx));
+                    LinearLayout.LayoutParams qlLp = new LinearLayout.LayoutParams(btnSize, btnSize);
+                    qlLp.setMarginEnd(dp(ctx, 2));
+                    bar.addView(qlBtn, qlLp);
 
                     // Place cleanly at right side of toolbar title area using reflection-free LayoutParams compatible with Toolbar
                     try {
@@ -2212,14 +2256,97 @@ public class MainHook implements IXposedHookLoadPackage {
             });
             XposedBridge.log(TAG + ": Hooked LinearLayout.onMeasure (Nautilus Grid/List/Sidebar zero-flash styling)");
         } catch (Throwable ignored) {}
+
+        // 5. Material Files Adapter hook (d91.w + d91.m): Mouse Right-Click Context Menu + Quick Look target tracking
+        try {
+            Class<?> adapterCls = XposedHelpers.findClassIfExists("d91", cl);
+            if (adapterCls != null) {
+                XposedBridge.hookAllMethods(adapterCls, "w", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            sCurrentMfAdapterRef = new WeakReference<>(param.thisObject);
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof List<?>) {
+                                sCurrentMfFileItems = new ArrayList<>((List<?>) param.args[0]);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+
+                XposedBridge.hookAllMethods(adapterCls, "m", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < 2) return;
+                            Object holder = param.args[0];
+                            int pos = ((Integer) param.args[1]);
+                            View itemView = extractViewHolderItemView(holder);
+                            if (itemView == null || !isPcMode(itemView.getContext())) return;
+
+                            List<?> list = sCurrentMfFileItems;
+                            File f = null;
+                            if (list != null && pos >= 0 && pos < list.size()) {
+                                f = extractFileFromFileItem(list.get(pos));
+                            }
+                            itemView.setTag(TAG_MF_FILE_OBJ, f);
+                            wireFinderItemContextAndHover(itemView);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked FileListAdapter (d91.{w,m}) for Right-Click Context Menu & Quick Look");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " FileListAdapter hook err: " + t);
+        }
+
+        // 6. Track FileListActivity & enable Spacebar Quick Look strictly inside Material Files (PC Mode only)
+        try {
+            Class<?> flaCls = XposedHelpers.findClassIfExists("me.zhanghai.android.files.filelist.FileListActivity", cl);
+            if (flaCls != null) {
+                XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (flaCls.isInstance(param.thisObject)) {
+                            sCurrentMfActivityRef = new WeakReference<>((Activity) param.thisObject);
+                        }
+                    }
+                });
+                XposedHelpers.findAndHookMethod(Activity.class, "dispatchKeyEvent", KeyEvent.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!flaCls.isInstance(param.thisObject)) return;
+                            Activity act = (Activity) param.thisObject;
+                            if (!isPcMode(act)) return;
+                            KeyEvent ev = (KeyEvent) param.args[0];
+                            if (ev == null || ev.getKeyCode() != KeyEvent.KEYCODE_SPACE) return;
+                            if (act.getCurrentFocus() instanceof EditText) return;
+                            if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) {
+                                Dialog active = sActiveQuickLookDialog;
+                                if (active != null && active.isShowing()) {
+                                    active.dismiss();
+                                } else {
+                                    triggerQuickLookForActiveContext(act);
+                                }
+                            }
+                            param.setResult(Boolean.TRUE);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked FileListActivity Spacebar Quick Look toggle");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " FileListActivity Quick Look hook err: " + t);
+        }
     }
 
-    /** Crisp vector macOS / GNOME Nautilus headerbar action button (Up, New+, Grid/List). */
+    /** Crisp vector macOS / GNOME Nautilus headerbar action button (Up, New+, Grid/List, Quick Look). */
     private static class NautilusActionButton extends View {
         static final int TYPE_UP = 0;
         static final int TYPE_NEW = 1;
         static final int TYPE_VIEW_GRID = 2;
         static final int TYPE_VIEW_LIST = 3;
+        static final int TYPE_QUICKLOOK = 4;
 
         private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2289,6 +2416,16 @@ public class MainHook implements IXposedHookLoadPackage {
                 rf.set(x1, y0, x1 + box, y0 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
                 rf.set(x0, y1, x0 + box, y1 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
                 rf.set(x1, y1, x1 + box, y1 + box); canvas.drawRoundRect(rf, cr, cr, strokeP);
+            } else if (iconType == TYPE_QUICKLOOK) {
+                // macOS Quick Look eye icon
+                float rx = s * 0.28f;
+                float ry = s * 0.19f;
+                Path eye = new Path();
+                eye.moveTo(cx - rx, cy);
+                eye.quadTo(cx, cy - ry * 1.45f, cx + rx, cy);
+                eye.quadTo(cx, cy + ry * 1.45f, cx - rx, cy);
+                canvas.drawPath(eye, strokeP);
+                canvas.drawCircle(cx, cy, s * 0.085f, fillP);
             } else {
                 // 3 horizontal list bars
                 float xL = cx - s * 0.22f, xR = cx + s * 0.22f;
@@ -2619,6 +2756,443 @@ public class MainHook implements IXposedHookLoadPackage {
         String c = (countText != null) ? countText.toString().trim() : "";
         if (!c.isEmpty() && !freeSpace.isEmpty()) return c + "  ·  " + freeSpace;
         return !c.isEmpty() ? c : freeSpace;
+    }
+
+    // -------------------------------------------------------------------------
+    // v2.5.0 Helpers: Finder Mouse Right-Click Context Menu & macOS Quick Look
+    // -------------------------------------------------------------------------
+
+    private static View extractViewHolderItemView(Object holder) {
+        if (holder == null) return null;
+        Class<?> c = holder.getClass();
+        while (c != null && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (View.class.isAssignableFrom(f.getType())) {
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(holder);
+                        if (v instanceof View) return (View) v;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static File extractFileFromFileItem(Object fileItem) {
+        if (fileItem == null) return null;
+        try {
+            Object pathObj = XposedHelpers.getObjectField(fileItem, "c");
+            if (pathObj == null) return null;
+            try {
+                Object fObj = XposedHelpers.callMethod(pathObj, "toFile");
+                if (fObj instanceof File) return (File) fObj;
+            } catch (Throwable ignored) {}
+            String p = pathObj.toString();
+            if (p != null && p.startsWith("/")) return new File(p);
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void wireFinderItemContextAndHover(View itemView) {
+        if (Boolean.TRUE.equals(itemView.getTag(TAG_MF_CTX_MENU_WIRED))) return;
+        itemView.setTag(TAG_MF_CTX_MENU_WIRED, Boolean.TRUE);
+
+        itemView.setOnHoverListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_HOVER_ENTER || act == MotionEvent.ACTION_HOVER_MOVE) {
+                Object tag = v.getTag(TAG_MF_FILE_OBJ);
+                if (tag instanceof File) sLastHoveredFile = (File) tag;
+            }
+            return false;
+        });
+
+        itemView.setOnContextClickListener(v -> {
+            if (!isPcMode(v.getContext())) return false;
+            return showFinderItemContextMenu(v);
+        });
+
+        itemView.setOnGenericMotionListener((v, ev) -> {
+            if (!isPcMode(v.getContext())) return false;
+            if (ev.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS
+                    && ev.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
+                return showFinderItemContextMenu(v);
+            }
+            return false;
+        });
+    }
+
+    private boolean showFinderItemContextMenu(View itemView) {
+        try {
+            Object tag = itemView.getTag(TAG_MF_FILE_OBJ);
+            final File file = (tag instanceof File) ? (File) tag : null;
+            Context ctx = itemView.getContext();
+            PopupMenu pm = new PopupMenu(ctx, itemView);
+            if (file != null) {
+                pm.getMenu().add(0, 1, 0, "Quick Look (Pratinjau)");
+            }
+            pm.getMenu().add(0, 2, 1, "Buka");
+            pm.getMenu().add(0, 3, 2, "Opsi Berkas Lainnya...");
+            pm.setOnMenuItemClickListener(item -> {
+                int id = item.getItemId();
+                if (id == 1 && file != null) {
+                    Activity act = resolveActivity(ctx);
+                    if (act != null) showQuickLookDialog(act, file);
+                    return true;
+                } else if (id == 2) {
+                    itemView.performClick();
+                    return true;
+                } else if (id == 3) {
+                    View menuBtn = findByIdName(itemView, ctx.getResources(), "menuButton");
+                    if (menuBtn != null) menuBtn.performClick();
+                    else itemView.performLongClick();
+                    return true;
+                }
+                return false;
+            });
+            pm.show();
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " Finder right-click menu err: " + t);
+            return false;
+        }
+    }
+
+    private static Activity resolveActivity(Context ctx) {
+        if (ctx instanceof Activity) return (Activity) ctx;
+        WeakReference<Activity> ref = sCurrentMfActivityRef;
+        return (ref != null) ? ref.get() : null;
+    }
+
+    private void triggerQuickLookForActiveContext(Context ctx) {
+        Activity act = resolveActivity(ctx);
+        if (act == null || act.isFinishing()) return;
+        File target = resolveQuickLookTargetFile();
+        if (target == null) {
+            Toast.makeText(act, "Pilih atau arahkan kursor ke berkas untuk Quick Look", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showQuickLookDialog(act, target);
+    }
+
+    private static File resolveQuickLookTargetFile() {
+        // 1. Selected file in Material Files FileListAdapter.p (FileItemSet)
+        try {
+            WeakReference<Object> ref = sCurrentMfAdapterRef;
+            Object adapter = (ref != null) ? ref.get() : null;
+            if (adapter != null) {
+                Object sel = XposedHelpers.getObjectField(adapter, "p");
+                if (sel instanceof Collection<?>) {
+                    for (Object fi : (Collection<?>) sel) {
+                        File f = extractFileFromFileItem(fi);
+                        if (f != null) return f;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. Last hovered file in the active folder
+        if (sLastHoveredFile != null && sLastHoveredFile.exists()) {
+            return sLastHoveredFile;
+        }
+
+        // 3. First non-empty previewable regular file in the active directory (fallback for 1-tap headerbar Quick Look)
+        List<?> items = sCurrentMfFileItems;
+        if (items != null) {
+            File firstPreviewable = null;
+            File firstAny = null;
+            for (Object fi : items) {
+                File f = extractFileFromFileItem(fi);
+                if (f == null || !f.exists()) continue;
+                if (firstAny == null) firstAny = f;
+                if (f.isFile() && (isImageFile(f) || isPdfFile(f) || isTextFile(f))) {
+                    if (f.length() > 0) return f;
+                    if (firstPreviewable == null) firstPreviewable = f;
+                }
+            }
+            if (firstPreviewable != null) return firstPreviewable;
+            if (firstAny != null) return firstAny;
+        }
+        return null;
+    }
+
+    private static String extOf(File f) {
+        String n = f.getName();
+        int dot = n.lastIndexOf('.');
+        return (dot >= 0 && dot < n.length() - 1) ? n.substring(dot + 1).toLowerCase(Locale.US) : "";
+    }
+
+    private static boolean isImageFile(File f) {
+        String e = extOf(f);
+        return e.equals("png") || e.equals("jpg") || e.equals("jpeg") || e.equals("webp") || e.equals("gif") || e.equals("bmp");
+    }
+
+    private static boolean isPdfFile(File f) {
+        return "pdf".equals(extOf(f));
+    }
+
+    private static boolean isTextFile(File f) {
+        String e = extOf(f);
+        return e.equals("txt") || e.equals("md") || e.equals("py") || e.equals("java") || e.equals("kt")
+                || e.equals("js") || e.equals("ts") || e.equals("json") || e.equals("xml") || e.equals("sh")
+                || e.equals("yml") || e.equals("yaml") || e.equals("csv") || e.equals("log") || e.equals("ini")
+                || e.equals("prop") || e.equals("conf") || e.equals("html") || e.equals("css")
+                || e.equals("c") || e.equals("cpp") || e.equals("h") || e.equals("rs") || e.equals("go");
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    private void showQuickLookDialog(Activity act, File file) {
+        try {
+            if (sActiveQuickLookDialog != null && sActiveQuickLookDialog.isShowing()) {
+                sActiveQuickLookDialog.dismiss();
+            }
+            boolean dark = isDarkTheme(act);
+            int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+            int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+            int bgCard = Color.parseColor(dark ? "#F41C1E25" : "#F8F7F8FC");
+            int border = Color.parseColor(dark ? "#36FFFFFF" : "#22000000");
+
+            Dialog dlg = new Dialog(act);
+            dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dlg.setCanceledOnTouchOutside(true);
+
+            LinearLayout root = new LinearLayout(act);
+            root.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(bgCard);
+            cardBg.setCornerRadius(dp(act, 14));
+            cardBg.setStroke(Math.max(1, dp(act, 1)), border);
+            root.setBackground(cardBg);
+
+            // Titlebar: macOS red close dot + centered filename + metadata
+            LinearLayout titleBar = new LinearLayout(act);
+            titleBar.setOrientation(LinearLayout.HORIZONTAL);
+            titleBar.setGravity(Gravity.CENTER_VERTICAL);
+            titleBar.setPadding(dp(act, 14), dp(act, 10), dp(act, 14), dp(act, 10));
+
+            View closeDot = new View(act);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            dotBg.setColor(Color.parseColor("#FFFF5F57"));
+            closeDot.setBackground(dotBg);
+            closeDot.setOnClickListener(v -> dlg.dismiss());
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(act, 13), dp(act, 13));
+            dotLp.setMarginEnd(dp(act, 12));
+            titleBar.addView(closeDot, dotLp);
+
+            TextView tvTitle = new TextView(act);
+            tvTitle.setText(file.getName());
+            tvTitle.setTextColor(fg);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvTitle.setGravity(Gravity.CENTER);
+            tvTitle.setSingleLine(true);
+            tvTitle.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            titleBar.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tvMeta = new TextView(act);
+            tvMeta.setText(file.isDirectory() ? "Folder" : formatBytes(file.length()));
+            tvMeta.setTextColor(fgMuted);
+            tvMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            titleBar.addView(tvMeta);
+            root.addView(titleBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            View topLine = new View(act);
+            topLine.setBackgroundColor(Color.parseColor(dark ? "#20FFFFFF" : "#16000000"));
+            root.addView(topLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+            // Preview Body
+            FrameLayout body = new FrameLayout(act);
+            body.setPadding(dp(act, 14), dp(act, 12), dp(act, 14), dp(act, 12));
+
+            final PdfRenderer[] pdfHolder = new PdfRenderer[]{null};
+            final ParcelFileDescriptor[] pfdHolder = new ParcelFileDescriptor[]{null};
+
+            if (file.isFile() && isImageFile(file)) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+                int origW = opts.outWidth, origH = opts.outHeight;
+                tvMeta.setText(origW + " × " + origH + " · " + formatBytes(file.length()));
+                int sample = 1;
+                while (origW / sample > 1400 || origH / sample > 1000) sample *= 2;
+                opts.inJustDecodeBounds = false;
+                opts.inSampleSize = sample;
+                Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+                ImageView iv = new ImageView(act);
+                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                if (bmp != null) iv.setImageBitmap(bmp);
+                body.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 380)));
+            } else if (file.isFile() && isPdfFile(file)) {
+                LinearLayout pdfWrap = new LinearLayout(act);
+                pdfWrap.setOrientation(LinearLayout.VERTICAL);
+                pdfWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+                ImageView pdfIv = new ImageView(act);
+                pdfIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                pdfWrap.addView(pdfIv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 345)));
+
+                LinearLayout pager = new LinearLayout(act);
+                pager.setOrientation(LinearLayout.HORIZONTAL);
+                pager.setGravity(Gravity.CENTER);
+                pager.setPadding(0, dp(act, 8), 0, 0);
+                TextView prevBtn = makeQuickLookBtn(act, "‹ Sebelumnya", dark, false);
+                TextView pageLbl = new TextView(act);
+                pageLbl.setTextColor(fgMuted);
+                pageLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                pageLbl.setPadding(dp(act, 14), 0, dp(act, 14), 0);
+                TextView nextBtn = makeQuickLookBtn(act, "Berikutnya ›", dark, false);
+                pager.addView(prevBtn);
+                pager.addView(pageLbl);
+                pager.addView(nextBtn);
+                pdfWrap.addView(pager);
+                body.addView(pdfWrap);
+
+                try {
+                    pfdHolder[0] = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+                    pdfHolder[0] = new PdfRenderer(pfdHolder[0]);
+                    final int totalPages = pdfHolder[0].getPageCount();
+                    final int[] curIdx = new int[]{0};
+                    tvMeta.setText("PDF · " + totalPages + " hal · " + formatBytes(file.length()));
+                    Runnable renderPage = () -> {
+                        try {
+                            PdfRenderer.Page page = pdfHolder[0].openPage(curIdx[0]);
+                            int pw = Math.min(1100, Math.max(400, page.getWidth() * 2));
+                            int ph = (int) (pw * (page.getHeight() / (float) Math.max(1, page.getWidth())));
+                            Bitmap bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888);
+                            bmp.eraseColor(Color.WHITE);
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                            page.close();
+                            pdfIv.setImageBitmap(bmp);
+                            pageLbl.setText("Hal " + (curIdx[0] + 1) + " / " + totalPages);
+                        } catch (Throwable ignored) {}
+                    };
+                    if (totalPages > 0) renderPage.run();
+                    prevBtn.setOnClickListener(v -> {
+                        if (curIdx[0] > 0) { curIdx[0]--; renderPage.run(); }
+                    });
+                    nextBtn.setOnClickListener(v -> {
+                        if (curIdx[0] < totalPages - 1) { curIdx[0]++; renderPage.run(); }
+                    });
+                } catch (Throwable t) {
+                    pageLbl.setText("Gagal merender PDF");
+                }
+            } else if (file.isFile() && isTextFile(file)) {
+                ScrollView sc = new ScrollView(act);
+                TextView codeTv = new TextView(act);
+                codeTv.setTypeface(Typeface.MONOSPACE);
+                codeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                codeTv.setTextColor(fg);
+                codeTv.setTextIsSelectable(true);
+                codeTv.setText(readFilePreviewText(file, 65536));
+                sc.addView(codeTv);
+                body.addView(sc, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 360)));
+            } else {
+                LinearLayout info = new LinearLayout(act);
+                info.setOrientation(LinearLayout.VERTICAL);
+                info.setPadding(dp(act, 8), dp(act, 14), dp(act, 8), dp(act, 14));
+                String kind = file.isDirectory() ? "Folder" : ("Berkas ." + extOf(file).toUpperCase(Locale.US));
+                String sizeInfo = file.isDirectory()
+                        ? ((file.list() != null ? file.list().length : 0) + " item")
+                        : formatBytes(file.length());
+                String mod = new SimpleDateFormat("dd MMM yyyy HH:mm", Locale.US).format(new Date(file.lastModified()));
+                TextView tv = new TextView(act);
+                tv.setText("Jenis: " + kind + "\nUkuran: " + sizeInfo + "\nDiubah: " + mod + "\nLokasi: " + file.getAbsolutePath());
+                tv.setTextColor(fg);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                tv.setLineSpacing(dp(act, 4), 1f);
+                info.addView(tv);
+                body.addView(info);
+            }
+
+            root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            // Footer actions
+            LinearLayout footer = new LinearLayout(act);
+            footer.setOrientation(LinearLayout.HORIZONTAL);
+            footer.setGravity(Gravity.END);
+            footer.setPadding(dp(act, 14), dp(act, 6), dp(act, 14), dp(act, 12));
+            TextView closeBtn = makeQuickLookBtn(act, "Tutup (Space)", dark, true);
+            closeBtn.setOnClickListener(v -> dlg.dismiss());
+            footer.addView(closeBtn);
+            root.addView(footer);
+
+            dlg.setContentView(root);
+            dlg.setOnKeyListener((d, keyCode, ev) -> {
+                if (ev.getAction() == KeyEvent.ACTION_DOWN
+                        && (keyCode == KeyEvent.KEYCODE_SPACE || keyCode == KeyEvent.KEYCODE_ESCAPE)) {
+                    d.dismiss();
+                    return true;
+                }
+                return false;
+            });
+            dlg.setOnDismissListener(d -> {
+                if (sActiveQuickLookDialog == d) sActiveQuickLookDialog = null;
+                try { if (pdfHolder[0] != null) pdfHolder[0].close(); } catch (Throwable ignored) {}
+                try { if (pfdHolder[0] != null) pfdHolder[0].close(); } catch (Throwable ignored) {}
+            });
+
+            Window win = dlg.getWindow();
+            if (win != null) {
+                win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                DisplayMetrics dm = act.getResources().getDisplayMetrics();
+                int w = Math.min(dp(act, 640), (int) (dm.widthPixels * 0.86f));
+                win.setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+                WindowManager.LayoutParams lp = win.getAttributes();
+                lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+                lp.dimAmount = 0.28f;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                        lp.setBlurBehindRadius(28);
+                    } catch (Throwable ignored) {}
+                }
+                win.setAttributes(lp);
+            }
+
+            sActiveQuickLookDialog = dlg;
+            dlg.show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " QuickLook err: " + t);
+        }
+    }
+
+    private static TextView makeQuickLookBtn(Context ctx, String text, boolean dark, boolean primary) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setTextColor(primary ? Color.WHITE : Color.parseColor(dark ? "#E8FFFFFF" : "#FF16161A"));
+        tv.setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6));
+        tv.setBackground(makePillBg(ctx,
+                primary ? Color.parseColor("#FF0A84FF") : Color.parseColor(dark ? "#1EFFFFFF" : "#14000000"),
+                0, 8f));
+        tv.setClickable(true);
+        return tv;
+    }
+
+    private static String readFilePreviewText(File file, int maxBytes) {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0, r;
+            while (total < maxBytes && (r = fis.read(buf, 0, Math.min(buf.length, maxBytes - total))) > 0) {
+                bos.write(buf, 0, r);
+                total += r;
+            }
+            String s = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            if (s.trim().isEmpty()) return "(berkas kosong)";
+            if (file.length() > maxBytes) s += "\n\n... [dipotong pada 64 KB]";
+            return s;
+        } catch (Throwable t) {
+            return "Gagal membaca berkas: " + t.getMessage();
+        }
     }
 
     /** macOS Sequoia vector Traffic Light button supporting focused, unfocused gray, and hover glyphs. */

@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.legion.macos.hook"
-    android:versionCode="240"
-    android:versionName="2.4.0">
+    android:versionCode="250"
+    android:versionName="2.5.0">
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
     <application android:label="@string/app_name">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="macOS Traffic Lights (Unfocused Gray + Hover Glyphs + Sequoia Tiling), Deduped Glass Dock, Portrait PC Mode, and Nautilus/Finder Material Files for ZUI 17.5" />
+        <meta-data android:name="xposeddescription" android:value="macOS Traffic Lights (Hover Glyphs + Sequoia Tiling), Deduped Glass Dock + Launchpad, Portrait PC Mode, and Nautilus/Finder Material Files with Quick Look and Right-Click Menu" />
         <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
     </application>
