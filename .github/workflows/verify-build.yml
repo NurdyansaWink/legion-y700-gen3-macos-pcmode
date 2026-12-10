@@ -1,0 +1,41 @@
+name: Verify Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK build-tools & platform 34
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "build-tools;34.0.0 platforms;android-34"
+
+      - name: Lint shell & Python scripts
+        run: |
+          python3 -m py_compile scripts/build_all.py scripts/patch_zui_icons.py
+          shellcheck -S warning scripts/install.sh scripts/uninstall.sh magisk-module/service.sh magisk-module/post-fs-data.sh magisk-module/uninstall.sh
+
+      - name: Build all RROs, APKs, and Magisk ZIP
+        run: |
+          python3 scripts/build_all.py
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: legion-macos-pcmode-dist
+          path: dist/
