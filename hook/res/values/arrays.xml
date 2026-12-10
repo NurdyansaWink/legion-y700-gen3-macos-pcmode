@@ -4,5 +4,6 @@
         <item>com.android.systemui</item>
         <item>system</item>
         <item>me.zhanghai.android.files</item>
+        <item>com.zui.desktoplauncher</item>
     </string-array>
 </resources>

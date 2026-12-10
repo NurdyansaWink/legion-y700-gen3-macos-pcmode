@@ -89,6 +89,10 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ACTION_TOGGLE_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_TOGGLE_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
+    private static final String ACTION_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
+    private static final String ACTION_SYNC_DESKTOP_ICON_SIZE = "com.legion.macos.menubar.ACTION_SYNC_DESKTOP_ICON_SIZE";
+    private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
+    private static final String PKG_DESKTOP_LAUNCHER = "com.zui.desktoplauncher";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
     private static final int TAG_WINDOW_DONE = 0x5A4D0001;
@@ -102,6 +106,15 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int TAG_MF_STATUS_BAR = 0x5A4D0026;
     private static final int TAG_MF_FILE_OBJ = 0x5A4D0027;
     private static final int TAG_MF_CTX_MENU_WIRED = 0x5A4D0028;
+    private static final int TAG_DESKTOP_MENU_ADDED = 0x5A4D0029;
+    private static final int TAG_DESKTOP_BUBBLE_RESIZING = 0x5A4D002A;
+
+    private static volatile WeakReference<Activity> sDesktopLauncherRef = null;
+    private static volatile boolean sDesktopBridgeRegistered = false;
+    private static volatile String sCurrentDesktopIconSize = "small";
+    private static volatile int sOrigDesktopIconPx = 150;
+    private static volatile int sOrigDesktopTextPx = 35;
+    private static volatile int sOrigDesktopFolderPx = 150;
 
     private static volatile Context sSysUiContext = null;
     private static volatile View sWorkNavDock = null;
@@ -121,20 +134,25 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.5: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.7.0: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.5: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.7.0: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.5: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.7.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
+            return;
+        }
+        if (PKG_DESKTOP_LAUNCHER.equals(lpparam.packageName)) {
+            XposedBridge.log(TAG + " v2.7.0: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
+            hookDesktopLauncher(lpparam.classLoader);
         }
     }
 
@@ -3667,6 +3685,449 @@ public class MainHook implements IXposedHookLoadPackage {
                     canvas.drawRoundRect(rf, cr, cr, p);
                 }
             }
+        }
+    }
+
+    // =========================================================================
+    // PART D: com.zui.desktoplauncher — PC Mode Desktop Icon Size (Small/Medium/Large)
+    // =========================================================================
+
+    private static String normalizeDesktopIconSize(String raw) {
+        if (raw == null) return "small";
+        String v = raw.trim().toLowerCase(Locale.US);
+        if ("medium".equals(v) || "large".equals(v) || "small".equals(v)) return v;
+        return "small";
+    }
+
+    private static volatile boolean sDesktopSizeOverrideActive = false;
+
+    private static String readDesktopIconSize(Context ctx) {
+        if (sDesktopSizeOverrideActive) return sCurrentDesktopIconSize;
+        try {
+            if (ctx != null) {
+                String val = Settings.Secure.getString(ctx.getContentResolver(), KEY_DESKTOP_ICON_SIZE);
+                if (val != null && !val.trim().isEmpty()) {
+                    sCurrentDesktopIconSize = normalizeDesktopIconSize(val);
+                    return sCurrentDesktopIconSize;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return sCurrentDesktopIconSize;
+    }
+
+    private static void persistAndBroadcastDesktopIconSize(Context ctx, String size) {
+        String norm = normalizeDesktopIconSize(size);
+        sCurrentDesktopIconSize = norm;
+        if (ctx == null) return;
+        try {
+            Settings.Secure.putString(ctx.getContentResolver(), KEY_DESKTOP_ICON_SIZE, norm);
+        } catch (Throwable ignored) {}
+        try {
+            Intent sync = new Intent(ACTION_SYNC_DESKTOP_ICON_SIZE);
+            sync.setPackage("com.legion.macos.menubar");
+            sync.putExtra("size", norm);
+            ctx.sendBroadcast(sync);
+        } catch (Throwable ignored) {}
+    }
+
+    private static int calcTargetDesktopIconPx(String size) {
+        int base = Math.max(100, sOrigDesktopIconPx);
+        if ("large".equals(size)) return base;
+        if ("medium".equals(size)) return Math.round(base * 0.79f);
+        return Math.round(base * 0.64f); // small (~96px vs 150px stock)
+    }
+
+    private static float calcTargetDesktopTextPx(String size) {
+        int base = Math.max(24, sOrigDesktopTextPx);
+        if ("large".equals(size)) return (float) base;
+        if ("medium".equals(size)) return Math.round(base * 0.83f);
+        return Math.round(base * 0.72f); // small (~25px vs 35px stock)
+    }
+
+    private static int calcTargetDesktopDrawablePadPx(String size) {
+        if ("large".equals(size)) return 0;
+        if ("medium".equals(size)) return 6;
+        return 7;
+    }
+
+    private static int calcTargetDesktopCellCapH(String size) {
+        int base = Math.max(100, sOrigDesktopIconPx);
+        if ("large".equals(size)) return Integer.MAX_VALUE;
+        if ("medium".equals(size)) return Math.round(base * 1.28f); // ~192px
+        return Math.round(base * 1.09f); // ~164px
+    }
+
+    private static boolean isWorkspaceCellLayout(View v) {
+        if (v == null || v.getParent() == null) return false;
+        return "Workspace".equals(v.getParent().getClass().getSimpleName());
+    }
+
+    private static boolean isWorkspaceBubbleTextView(View v) {
+        if (v == null || v.getParent() == null) return false;
+        android.view.ViewParent p1 = v.getParent();
+        if (!"ShortcutAndWidgetContainer".equals(p1.getClass().getSimpleName())) return false;
+        if (!(p1 instanceof View)) return false;
+        android.view.ViewParent p2 = ((View) p1).getParent();
+        if (!(p2 instanceof View)) return false;
+        return isWorkspaceCellLayout((View) p2);
+    }
+
+    private static void applySizeToDesktopBubble(TextView btv, String size) {
+        if (btv == null) return;
+        if (Boolean.TRUE.equals(btv.getTag(TAG_DESKTOP_BUBBLE_RESIZING))) return;
+        btv.setTag(TAG_DESKTOP_BUBBLE_RESIZING, Boolean.TRUE);
+        try {
+            int targetIcon = calcTargetDesktopIconPx(size);
+            float targetText = calcTargetDesktopTextPx(size);
+            int targetPad = calcTargetDesktopDrawablePadPx(size);
+            boolean changed = false;
+
+            int curIcon = -1;
+            try {
+                curIcon = XposedHelpers.getIntField(btv, "l");
+            } catch (Throwable ignored) {}
+            if (curIcon != targetIcon) {
+                try {
+                    XposedHelpers.callMethod(btv, "setIconSize", targetIcon);
+                } catch (Throwable ignored) {
+                    try { XposedHelpers.setIntField(btv, "l", targetIcon); } catch (Throwable ignored2) {}
+                }
+                changed = true;
+            }
+
+            if (Math.abs(btv.getTextSize() - targetText) > 0.5f) {
+                btv.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetText);
+                changed = true;
+            }
+            if (btv.getCompoundDrawablePadding() != targetPad) {
+                btv.setCompoundDrawablePadding(targetPad);
+                changed = true;
+            }
+            // Keep horizontal padding slim so full app labels (e.g. "Buku catatan") fit without ellipsis
+            int wantHPad = "large".equals(size) ? 12 : 6;
+            if (btv.getPaddingLeft() > wantHPad || btv.getPaddingRight() > wantHPad) {
+                btv.setPadding(wantHPad, btv.getPaddingTop(), wantHPad, btv.getPaddingBottom());
+                changed = true;
+            }
+            try {
+                XposedHelpers.callMethod(btv, "setCenterVertically", true);
+            } catch (Throwable ignored) {}
+
+            Object iconObj = null;
+            try {
+                iconObj = XposedHelpers.getObjectField(btv, "g");
+            } catch (Throwable ignored) {}
+            if (iconObj instanceof Drawable) {
+                Drawable d = (Drawable) iconObj;
+                Rect b = d.getBounds();
+                if (changed || b == null || b.width() != targetIcon || b.height() != targetIcon) {
+                    try {
+                        XposedHelpers.callMethod(btv, "applyCompoundDrawables", d);
+                    } catch (Throwable ignored) {
+                        d.setBounds(0, 0, targetIcon, targetIcon);
+                        btv.setCompoundDrawables(null, d, null, null);
+                    }
+                    changed = true;
+                }
+            }
+
+            if (changed) {
+                btv.requestLayout();
+                btv.invalidate();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            btv.setTag(TAG_DESKTOP_BUBBLE_RESIZING, null);
+        }
+    }
+
+    private static void applyDesktopIconSizeToTree(View root, String size) {
+        if (root == null) return;
+        String simple = root.getClass().getSimpleName();
+        if ("CellLayout".equals(simple) && isWorkspaceCellLayout(root)) {
+            // Reset cached cell dimensions so CellLayout.onMeasure recomputes capW/capH cleanly
+            try {
+                XposedHelpers.setIntField(root, "a", 0);
+                XposedHelpers.setIntField(root, "b", 0);
+            } catch (Throwable ignored) {}
+            root.requestLayout();
+            root.invalidate();
+        } else if (root instanceof TextView && isWorkspaceBubbleTextView(root)) {
+            applySizeToDesktopBubble((TextView) root, size);
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                applyDesktopIconSizeToTree(vg.getChildAt(i), size);
+            }
+        }
+    }
+
+    private static void applyDesktopIconSizeLive(Activity act, String size) {
+        if (act == null) return;
+        final String norm = normalizeDesktopIconSize(size);
+        sCurrentDesktopIconSize = norm;
+        sDesktopSizeOverrideActive = true;
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                Object dp = null;
+                try {
+                    dp = XposedHelpers.callMethod(act, "getDeviceProfile");
+                } catch (Throwable ignored) {}
+                if (dp != null) {
+                    int targetIcon = calcTargetDesktopIconPx(norm);
+                    int targetText = Math.round(calcTargetDesktopTextPx(norm));
+                    int targetPad = calcTargetDesktopDrawablePadPx(norm);
+                    int targetFolder = "large".equals(norm) ? sOrigDesktopFolderPx
+                            : ("medium".equals(norm) ? Math.round(sOrigDesktopFolderPx * 0.82f)
+                            : Math.round(sOrigDesktopFolderPx * 0.68f));
+                    try { XposedHelpers.setIntField(dp, "iconSizePx", targetIcon); } catch (Throwable ignored) {}
+                    try { XposedHelpers.setIntField(dp, "iconTextSizePx", targetText); } catch (Throwable ignored) {}
+                    try { XposedHelpers.setIntField(dp, "iconDrawablePaddingPx", targetPad); } catch (Throwable ignored) {}
+                    try { XposedHelpers.setIntField(dp, "folderIconSizePx", targetFolder); } catch (Throwable ignored) {}
+                }
+                Window w = act.getWindow();
+                if (w != null && w.getDecorView() != null) {
+                    applyDesktopIconSizeToTree(w.getDecorView(), norm);
+                }
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": applyDesktopIconSizeLive err: " + t);
+            }
+        });
+    }
+
+    private void hookDesktopLauncher(ClassLoader cl) {
+        // 1. DeviceProfile.updateIconSize(): capture ZUI baseline and apply selected desktop icon size
+        try {
+            Class<?> dpCls = XposedHelpers.findClassIfExists("com.zui.desktoplauncher.DeviceProfile", cl);
+            if (dpCls != null) {
+                XposedHelpers.findAndHookMethod(dpCls, "updateIconSize", float.class, Resources.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object dp = param.thisObject;
+                            int origIcon = XposedHelpers.getIntField(dp, "iconSizePx");
+                            int origText = XposedHelpers.getIntField(dp, "iconTextSizePx");
+                            int origFolder = XposedHelpers.getIntField(dp, "folderIconSizePx");
+                            if (origIcon >= 120) sOrigDesktopIconPx = origIcon;
+                            if (origText >= 28) sOrigDesktopTextPx = origText;
+                            if (origFolder >= 120) sOrigDesktopFolderPx = origFolder;
+
+                            Activity act = sDesktopLauncherRef != null ? sDesktopLauncherRef.get() : null;
+                            String size = readDesktopIconSize(act);
+                            if (!"large".equals(size)) {
+                                int targetIcon = calcTargetDesktopIconPx(size);
+                                int targetText = Math.round(calcTargetDesktopTextPx(size));
+                                int targetPad = calcTargetDesktopDrawablePadPx(size);
+                                int targetFolder = "medium".equals(size)
+                                        ? Math.round(sOrigDesktopFolderPx * 0.82f)
+                                        : Math.round(sOrigDesktopFolderPx * 0.68f);
+                                XposedHelpers.setIntField(dp, "iconSizePx", targetIcon);
+                                XposedHelpers.setIntField(dp, "iconTextSizePx", targetText);
+                                XposedHelpers.setIntField(dp, "iconDrawablePaddingPx", targetPad);
+                                XposedHelpers.setIntField(dp, "folderIconSizePx", targetFolder);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked DeviceProfile.updateIconSize (PC Desktop Icon Size)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook DeviceProfile err: " + t);
+        }
+
+        // 2. CellLayout.onMeasure(): tighten desktop workspace grid cells proportionally while keeping drag/drop coordinates in sync
+        try {
+            Class<?> clCls = XposedHelpers.findClassIfExists("com.zui.desktoplauncher.CellLayout", cl);
+            if (clCls != null) {
+                XposedHelpers.findAndHookMethod(clCls, "onMeasure", int.class, int.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            View cellLayout = (View) param.thisObject;
+                            if (!isWorkspaceCellLayout(cellLayout)) return;
+                            String size = readDesktopIconSize(cellLayout.getContext());
+                            if ("large".equals(size)) return;
+
+                            int cellW = XposedHelpers.getIntField(cellLayout, "a");
+                            int cellH = XposedHelpers.getIntField(cellLayout, "b");
+                            int capH = calcTargetDesktopCellCapH(size);
+                            int newH = Math.min(cellH, capH);
+                            // Keep natural cellW so column 0 stays flush with the left desktop edge and labels never truncate
+                            if (cellW > 0 && newH > 0 && newH != cellH) {
+                                XposedHelpers.setIntField(cellLayout, "b", newH);
+                                Object sawc = XposedHelpers.getObjectField(cellLayout, "mShortcutsAndWidgets");
+                                if (sawc instanceof View) {
+                                    int countX = XposedHelpers.getIntField(cellLayout, "mCountX");
+                                    int countY = XposedHelpers.getIntField(cellLayout, "mCountY");
+                                    Object border = XposedHelpers.getObjectField(cellLayout, "mBorderSpace");
+                                    XposedHelpers.callMethod(sawc, "setCellDimensions", cellW, newH, countX, countY, border);
+                                    View sawcView = (View) sawc;
+                                    int mw = sawcView.getMeasuredWidth();
+                                    int mh = sawcView.getMeasuredHeight();
+                                    if (mw > 0 && mh > 0) {
+                                        sawcView.measure(
+                                                View.MeasureSpec.makeMeasureSpec(mw, View.MeasureSpec.EXACTLY),
+                                                View.MeasureSpec.makeMeasureSpec(mh, View.MeasureSpec.EXACTLY));
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked CellLayout.onMeasure (PC Desktop Compact Grid)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook CellLayout err: " + t);
+        }
+
+        // 3. BubbleTextView.setIcon() & onMeasure(): ensure workspace desktop shortcuts match active preset immediately
+        try {
+            Class<?> btvCls = XposedHelpers.findClassIfExists("com.zui.desktoplauncher.BubbleTextView", cl);
+            if (btvCls != null) {
+                XposedBridge.hookAllMethods(btvCls, "setIcon", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof TextView)) return;
+                            TextView btv = (TextView) param.thisObject;
+                            if (!isWorkspaceBubbleTextView(btv)) return;
+                            applySizeToDesktopBubble(btv, readDesktopIconSize(btv.getContext()));
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedHelpers.findAndHookMethod(btvCls, "onMeasure", int.class, int.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof TextView)) return;
+                            TextView btv = (TextView) param.thisObject;
+                            if (!isWorkspaceBubbleTextView(btv)) return;
+                            applySizeToDesktopBubble(btv, readDesktopIconSize(btv.getContext()));
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked BubbleTextView (PC Desktop Icon Scaling)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook BubbleTextView err: " + t);
+        }
+
+        // 4. WorkLauncher.onCreate() / onResume(): register live broadcast & Settings.Secure observer
+        try {
+            Class<?> wlCls = XposedHelpers.findClassIfExists("com.zui.desktoplauncher.workmode.WorkLauncher", cl);
+            if (wlCls != null) {
+                XposedHelpers.findAndHookMethod(wlCls, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Activity act = (Activity) param.thisObject;
+                            sDesktopLauncherRef = new WeakReference<>(act);
+                            if (!sDesktopBridgeRegistered) {
+                                sDesktopBridgeRegistered = true;
+                                Context appCtx = act.getApplicationContext();
+                                IntentFilter f = new IntentFilter(ACTION_SET_DESKTOP_ICON_SIZE);
+                                BroadcastReceiver rx = new BroadcastReceiver() {
+                                    @Override
+                                    public void onReceive(Context c, Intent intent) {
+                                        String sz = intent != null ? intent.getStringExtra("size") : null;
+                                        if (sz == null) sz = readDesktopIconSize(c);
+                                        Activity cur = sDesktopLauncherRef != null ? sDesktopLauncherRef.get() : null;
+                                        if (cur != null) applyDesktopIconSizeLive(cur, sz);
+                                    }
+                                };
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    appCtx.registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
+                                } else {
+                                    appCtx.registerReceiver(rx, f);
+                                }
+                                appCtx.getContentResolver().registerContentObserver(
+                                        Settings.Secure.getUriFor(KEY_DESKTOP_ICON_SIZE),
+                                        false,
+                                        new ContentObserver(new Handler(Looper.getMainLooper())) {
+                                            @Override
+                                            public void onChange(boolean selfChange) {
+                                                sDesktopSizeOverrideActive = false;
+                                                Activity cur = sDesktopLauncherRef != null ? sDesktopLauncherRef.get() : null;
+                                                if (cur != null) applyDesktopIconSizeLive(cur, readDesktopIconSize(cur));
+                                            }
+                                        });
+                                XposedBridge.log(TAG + ": Registered PC Desktop Icon Size live bridge");
+                            }
+                            applyDesktopIconSizeLive(act, readDesktopIconSize(act));
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + ": WorkLauncher.onResume err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked WorkLauncher.onResume");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook WorkLauncher err: " + t);
+        }
+
+        // 5. ArrowPopup.reorderAndShow(): inject native desktop right-click/long-press options (Small / Medium / Large)
+        try {
+            Class<?> apCls = XposedHelpers.findClassIfExists("com.zui.desktoplauncher.popup.ArrowPopup", cl);
+            if (apCls != null) {
+                XposedHelpers.findAndHookMethod(apCls, "reorderAndShow", int.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object popup = param.thisObject;
+                            if (!(popup instanceof LinearLayout)) return;
+                            if (!"WorkPopupView".equals(popup.getClass().getSimpleName())) return;
+                            // Field 'h' (RectF) is only non-null for empty desktop context menu (WorkPopupView.show)
+                            Object anchorRect = null;
+                            try { anchorRect = XposedHelpers.getObjectField(popup, "h"); } catch (Throwable ignored) {}
+                            if (anchorRect == null) return;
+
+                            LinearLayout popupView = (LinearLayout) popup;
+                            if (Boolean.TRUE.equals(popupView.getTag(TAG_DESKTOP_MENU_ADDED))) return;
+                            popupView.setTag(TAG_DESKTOP_MENU_ADDED, Boolean.TRUE);
+
+                            Context ctx = popupView.getContext();
+                            int layoutId = ctx.getResources().getIdentifier("system_shortcut_text_only", "layout", PKG_DESKTOP_LAUNCHER);
+                            if (layoutId == 0) return;
+
+                            String cur = readDesktopIconSize(ctx);
+                            final String[][] opts = new String[][]{
+                                    {"small", "Ikon Desktop: Kecil (Small)"},
+                                    {"medium", "Ikon Desktop: Sedang (Medium)"},
+                                    {"large", "Ikon Desktop: Besar (Large)"}
+                            };
+                            for (String[] opt : opts) {
+                                final String key = opt[0];
+                                final String label = (key.equals(cur) ? "✓ " : "   ") + opt[1];
+                                View item = (View) XposedHelpers.callMethod(popup, "inflateAndAdd", layoutId, popupView);
+                                if (item == null) continue;
+                                try {
+                                    View iconV = (View) XposedHelpers.callMethod(item, "getIconView");
+                                    if (iconV != null) iconV.setVisibility(View.GONE);
+                                } catch (Throwable ignored) {}
+                                try {
+                                    TextView bt = (TextView) XposedHelpers.callMethod(item, "getBubbleText");
+                                    if (bt != null) bt.setText(label);
+                                } catch (Throwable ignored) {}
+                                item.setOnClickListener(v -> {
+                                    persistAndBroadcastDesktopIconSize(ctx, key);
+                                    Activity curAct = sDesktopLauncherRef != null ? sDesktopLauncherRef.get() : null;
+                                    if (curAct != null) applyDesktopIconSizeLive(curAct, key);
+                                    try {
+                                        XposedHelpers.callMethod(popup, "close", true);
+                                    } catch (Throwable ignored) {}
+                                });
+                            }
+                            param.args[0] = popupView.getChildCount();
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + ": WorkPopupView inject err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked ArrowPopup.reorderAndShow (Desktop Right-Click Icon Size Menu)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook ArrowPopup err: " + t);
         }
     }
 }

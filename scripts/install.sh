@@ -95,12 +95,12 @@ echo "[2/4] Installing $(basename "$HOOK_APK") and $(basename "$MENUBAR_APK")"
 "${ADB[@]}" install -r "$HOOK_APK"
 "${ADB[@]}" install -r "$MENUBAR_APK"
 
-# 5. Configure Vector scopes (3 strict scopes only: preserves Play Integrity / banking safety)
-echo "[3/4] Configuring Vector module & scopes (system, com.android.systemui, me.zhanghai.android.files)"
+# 5. Configure Vector scopes (4 strict scopes only: preserves Play Integrity / banking safety)
+echo "[3/4] Configuring Vector module & scopes (system, com.android.systemui, me.zhanghai.android.files, com.zui.desktoplauncher)"
 "${ADB[@]}" shell "su -c '
 if [ -x /data/adb/modules/zygisk_vector/cli ]; then
     /data/adb/modules/zygisk_vector/cli modules enable com.legion.macos.hook || true
-    /data/adb/modules/zygisk_vector/cli scope set com.legion.macos.hook system/0 com.android.systemui/0 me.zhanghai.android.files/0 || true
+    /data/adb/modules/zygisk_vector/cli scope set com.legion.macos.hook system/0 com.android.systemui/0 me.zhanghai.android.files/0 com.zui.desktoplauncher/0 || true
 fi
 '"
 

@@ -92,19 +92,22 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.5 / Bar v2.4.5";
+    private static final String SUITE_VERSION = "v1.4.2 / Hook v2.7.0 / Bar v2.5.0";
     private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_ZUI_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
+    private static final String ACTION_ZUI_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
     public static final String ACTION_TOGGLE_NOTIF_CENTER = "com.legion.macos.menubar.ACTION_TOGGLE_NOTIF_CENTER";
+    public static final String ACTION_SYNC_DESKTOP_ICON_SIZE = "com.legion.macos.menubar.ACTION_SYNC_DESKTOP_ICON_SIZE";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String CLS_MATERIAL_FILES = "me.zhanghai.android.files.filelist.FileListActivity";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
     private static final String KEY_PC_MODE_DPI = "legion_pc_mode_dpi";
     private static final String KEY_HIDE_STYLUS_PILL = "legion_hide_stylus_pill";
+    private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
     private static final int DEFAULT_PC_MODE_DPI = 360;
     private static final int TABLET_BASELINE_DPI = 440;
     private static final int TX_SET_FORCED_DISPLAY_DENSITY_FOR_USER = 12; // Verified from TB321FU ZUI 17.5 framework.jar classes4.dex
@@ -188,6 +191,13 @@ public class MacMenuBarService extends AccessibilityService {
                 if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleSpotlightModal);
             } else if (ACTION_TOGGLE_NOTIF_CENTER.equals(act)) {
                 if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleNotificationCenterDrawer);
+            } else if (ACTION_SYNC_DESKTOP_ICON_SIZE.equals(act)) {
+                String sz = intent.getStringExtra("size");
+                if (sz != null) {
+                    String norm = normalizeDesktopIconSize(sz);
+                    prefs().edit().putString(KEY_DESKTOP_ICON_SIZE, norm).apply();
+                    try { Settings.Secure.putString(getContentResolver(), KEY_DESKTOP_ICON_SIZE, norm); } catch (Throwable ignored) {}
+                }
             }
         }
     };
@@ -252,6 +262,7 @@ public class MacMenuBarService extends AccessibilityService {
         f.addAction(ACTION_TOGGLE_LAUNCHPAD);
         f.addAction(ACTION_TOGGLE_SPOTLIGHT);
         f.addAction(ACTION_TOGGLE_NOTIF_CENTER);
+        f.addAction(ACTION_SYNC_DESKTOP_ICON_SIZE);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(sysReceiver, f, Context.RECEIVER_EXPORTED);
         } else {
@@ -399,6 +410,42 @@ public class MacMenuBarService extends AccessibilityService {
         } catch (Throwable t) {
             Log.e(TAG, "setPreferredPcModeDpi err", t);
             Toast.makeText(this, "Gagal mengatur skala DPI", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private String normalizeDesktopIconSize(String raw) {
+        if (raw == null) return "small";
+        String v = raw.trim().toLowerCase(Locale.US);
+        if ("medium".equals(v) || "large".equals(v) || "small".equals(v)) return v;
+        return "small";
+    }
+
+    private String getPreferredDesktopIconSize() {
+        try {
+            String s = Settings.Secure.getString(getContentResolver(), KEY_DESKTOP_ICON_SIZE);
+            if (s != null && !s.trim().isEmpty()) return normalizeDesktopIconSize(s);
+        } catch (Throwable ignored) {}
+        return normalizeDesktopIconSize(prefs().getString(KEY_DESKTOP_ICON_SIZE, "small"));
+    }
+
+    private void setPreferredDesktopIconSize(String size) {
+        String norm = normalizeDesktopIconSize(size);
+        prefs().edit().putString(KEY_DESKTOP_ICON_SIZE, norm).apply();
+        try {
+            Settings.Secure.putString(getContentResolver(), KEY_DESKTOP_ICON_SIZE, norm);
+        } catch (Throwable t) {
+            Log.w(TAG, "setPreferredDesktopIconSize secure put failed: " + t);
+        }
+        try {
+            Intent i = new Intent(ACTION_ZUI_SET_DESKTOP_ICON_SIZE);
+            i.setPackage("com.zui.desktoplauncher");
+            i.putExtra("size", norm);
+            sendBroadcast(i);
+            String label = "small".equals(norm) ? "Kecil (Small)"
+                    : ("medium".equals(norm) ? "Sedang (Medium)" : "Besar (Large)");
+            Toast.makeText(this, "Ikon Desktop: " + label, Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Log.e(TAG, "setPreferredDesktopIconSize broadcast err", t);
         }
     }
 
@@ -1077,6 +1124,11 @@ public class MacMenuBarService extends AccessibilityService {
         addPopupItem(menu, (curDpi == 400 ? "✓ " : "") + "Skala PC: 400 dpi (Native)", () -> setPreferredPcModeDpi(400));
         addPopupItem(menu, (curDpi == 440 ? "✓ " : "") + "Skala PC: 440 dpi (Bawaan ZUI)", () -> setPreferredPcModeDpi(440));
         addPopupDivider(menu);
+        String curIconSz = getPreferredDesktopIconSize();
+        addPopupItem(menu, ("small".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Kecil (Small)", () -> setPreferredDesktopIconSize("small"));
+        addPopupItem(menu, ("medium".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Sedang (Medium)", () -> setPreferredDesktopIconSize("medium"));
+        addPopupItem(menu, ("large".equals(curIconSz) ? "✓ " : "") + "Ikon Desktop: Besar (Large)", () -> setPreferredDesktopIconSize("large"));
+        addPopupDivider(menu);
         boolean hideStylus = isHideStylusInPcMode();
         addPopupItem(menu, hideStylus ? "✓ Sembunyikan Tombol Stylus" : "Sembunyikan Tombol Stylus", () -> setHideStylusInPcMode(!hideStylus));
         addPopupItem(menu, isDarkTheme() ? "Beralih ke Light Mode" : "Beralih ke Dark Mode", this::toggleDarkMode);
@@ -1263,6 +1315,40 @@ public class MacMenuBarService extends AccessibilityService {
         LinearLayout.LayoutParams dpiLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dpiLp.topMargin = dp(8);
         root.addView(dpiCard, dpiLp);
+
+        // Row 5b: Desktop Icon Size Segmented Bar (Small / Medium / Large)
+        LinearLayout iconCard = makeSliderCard("Ikon Desktop", fg, fgMuted);
+        LinearLayout iconRow = new LinearLayout(this);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        String curIconSz = getPreferredDesktopIconSize();
+        String[][] iconPresets = new String[][]{
+                {"small", "Kecil"},
+                {"medium", "Sedang"},
+                {"large", "Besar"}
+        };
+        for (int i = 0; i < iconPresets.length; i++) {
+            final String key = iconPresets[i][0];
+            final String label = iconPresets[i][1];
+            boolean sel = key.equals(curIconSz);
+            TextView chip = new TextView(this);
+            chip.setText(label);
+            chip.setGravity(Gravity.CENTER);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            chip.setTypeface(Typeface.create("sans-serif-medium", sel ? Typeface.BOLD : Typeface.NORMAL));
+            chip.setTextColor(sel ? Color.WHITE : fg);
+            chip.setPadding(0, dp(6), 0, dp(6));
+            chip.setBackground(makeSubCardDrawable(8, sel));
+            chip.setOnClickListener(v -> {
+                setPreferredDesktopIconSize(key);
+                dismissPopup();
+                toggleControlCenterPopover();
+            });
+            iconRow.addView(chip, makeWeightedLp(0, 1f, 0, 0, i < iconPresets.length - 1 ? dp(6) : 0, 0));
+        }
+        iconCard.addView(iconRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        iconLp.topMargin = dp(8);
+        root.addView(iconCard, iconLp);
 
         // Row 6: Desktop Utilities (Stylus Pill Toggle + Android Quick Settings fallback)
         LinearLayout utilRow = new LinearLayout(this);
