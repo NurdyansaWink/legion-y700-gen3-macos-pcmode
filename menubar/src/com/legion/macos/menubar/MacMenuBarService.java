@@ -2,6 +2,7 @@ package com.legion.macos.menubar;
 
 import android.accessibilityservice.AccessibilityService;
 import android.app.ActivityManager;
+import android.app.Dialog;
 import android.app.KeyguardManager;
 import android.app.UiModeManager;
 import android.app.WallpaperManager;
@@ -31,6 +32,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
@@ -56,12 +58,14 @@ import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -87,7 +91,7 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.0 / Hook v2.5.0 / Bar v2.3.0";
+    private static final String SUITE_VERSION = "v1.4.0 / Hook v2.6.0 / Bar v2.4.0";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
     public static final String ACTION_TOGGLE_NOTIF_CENTER = "com.legion.macos.menubar.ACTION_TOGGLE_NOTIF_CENTER";
@@ -104,14 +108,17 @@ public class MacMenuBarService extends AccessibilityService {
     private volatile int lastStylusState = -1;
 
     private WindowManager wm;
+    private Dialog barDialog;
     private LinearLayout barRoot;
     private WindowManager.LayoutParams barParams;
 
+    private Dialog activeOverlayDialog;
     private View activeOverlayView;
     private WindowManager.LayoutParams activeOverlayParams;
     private String activePopupTag = null;
     private boolean isOverlayAttached = false;
 
+    private Dialog activeBannerDialog;
     private View activeBannerView;
     private boolean isBannerAttached = false;
     private final Runnable bannerAutoHide = this::dismissNotificationBanner;
@@ -283,7 +290,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.3.0 connected (Launchpad + Notifications + Blur + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.0 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -528,20 +535,100 @@ public class MacMenuBarService extends AccessibilityService {
         return false;
     }
 
+    private Dialog createGlassOverlayDialog(View content, int widthPx, int heightPx, int gravity,
+                                            int xPx, int yPx, Drawable winBg, int bgBlurRadiusPx,
+                                            boolean focusable, boolean watchOutside, boolean dimBackdrop,
+                                            int backdropBlurPx, float dimAmount) {
+        Context themed = new ContextThemeWrapper(this, android.R.style.Theme_Translucent_NoTitleBar);
+        Dialog dlg = new Dialog(themed, android.R.style.Theme_Translucent_NoTitleBar);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setContentView(content);
+        dlg.setCancelable(watchOutside);
+        dlg.setCanceledOnTouchOutside(watchOutside);
+
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setWindowAnimations(0);
+            win.setFormat(PixelFormat.TRANSLUCENT);
+            if (Build.VERSION.SDK_INT >= 31 && bgBlurRadiusPx > 0) {
+                try {
+                    win.setBackgroundBlurRadius(bgBlurRadiusPx);
+                } catch (Throwable ignored) {}
+            }
+            win.setBackgroundDrawable(winBg != null ? winBg : new ColorDrawable(Color.TRANSPARENT));
+            win.setGravity(gravity);
+            win.setLayout(widthPx, heightPx);
+
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+            lp.x = xPx;
+            lp.y = yPx;
+            lp.flags |= WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            if (!focusable) {
+                lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            }
+            if (watchOutside) {
+                lp.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+            }
+            if (dimBackdrop) {
+                lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+                lp.dimAmount = dimAmount;
+                if (Build.VERSION.SDK_INT >= 31 && backdropBlurPx > 0) {
+                    try {
+                        lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                        lp.setBlurBehindRadius(backdropBlurPx);
+                    } catch (Throwable ignored) {}
+                }
+            } else {
+                lp.flags &= ~WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+                lp.dimAmount = 0f;
+            }
+            win.setAttributes(lp);
+        }
+        return dlg;
+    }
+
     private void refreshPcModeVisibility() {
         boolean active = isPcModeActive() && !shouldAutoHideForFullscreenOrTopWindow();
         if (active && !isBarAttached) {
             try {
-                wm.addView(barRoot, barParams);
+                if (barDialog == null) {
+                    int h = (barParams != null) ? barParams.height : dp(28);
+                    barDialog = createGlassOverlayDialog(
+                            barRoot,
+                            WindowManager.LayoutParams.MATCH_PARENT,
+                            h,
+                            Gravity.TOP | Gravity.START,
+                            0, 0,
+                            makeGlassBarBackground(isDarkTheme()),
+                            64,
+                            false, false, false, 0, 0f);
+                    Window w = barDialog.getWindow();
+                    if (w != null) {
+                        w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+                    }
+                }
+                barDialog.show();
                 isBarAttached = true;
             } catch (Throwable t) {
-                Log.e(TAG, "addView failed", t);
+                Log.w(TAG, "barDialog glass fallback to wm.addView", t);
+                try {
+                    wm.addView(barRoot, barParams);
+                    isBarAttached = true;
+                } catch (Throwable t2) {
+                    Log.e(TAG, "addView failed", t2);
+                }
             }
         } else if (!active && isBarAttached) {
             dismissPopup();
             dismissNotificationBanner();
             try {
-                wm.removeView(barRoot);
+                if (barDialog != null && barDialog.isShowing()) {
+                    barDialog.dismiss();
+                } else if (barRoot.getParent() != null) {
+                    wm.removeView(barRoot);
+                }
                 isBarAttached = false;
             } catch (Throwable ignored) {}
         }
@@ -657,17 +744,27 @@ public class MacMenuBarService extends AccessibilityService {
         barParams.y = 0;
     }
 
-    private void applyBarTheme() {
-        boolean dark = isDarkTheme();
-        int barFill = Color.parseColor(dark ? "#CC16171D" : "#DDF3F4F8");
-        int border = Color.parseColor(dark ? "#1EFFFFFF" : "#18000000");
+    private Drawable makeGlassBarBackground(boolean dark) {
+        int barFill = Color.parseColor(dark ? "#7614161E" : "#96F4F6FC");
+        int border = Color.parseColor(dark ? "#30FFFFFF" : "#22000000");
         GradientDrawable borderLayer = new GradientDrawable();
         borderLayer.setColor(border);
         GradientDrawable fillLayer = new GradientDrawable();
         fillLayer.setColor(barFill);
         LayerDrawable ld = new LayerDrawable(new Drawable[]{borderLayer, fillLayer});
         ld.setLayerInset(1, 0, 0, 0, Math.max(1, dp(0.8f)));
-        if (barRoot != null) barRoot.setBackground(ld);
+        return ld;
+    }
+
+    private void applyBarTheme() {
+        boolean dark = isDarkTheme();
+        Drawable barBg = makeGlassBarBackground(dark);
+        if (barDialog != null && barDialog.getWindow() != null) {
+            barDialog.getWindow().setBackgroundDrawable(barBg);
+            if (barRoot != null) barRoot.setBackground(null);
+        } else if (barRoot != null) {
+            barRoot.setBackground(barBg);
+        }
 
         int fgPrimary = Color.parseColor(dark ? "#FFFFFFFF" : "#FF16161A");
         int fgSecondary = Color.parseColor(dark ? "#E0FFFFFF" : "#D816161A");
@@ -699,9 +796,9 @@ public class MacMenuBarService extends AccessibilityService {
     private GradientDrawable makeGlassPanelDrawable(float radiusDp) {
         boolean dark = isDarkTheme();
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(dark ? "#EB1D1F26" : "#F2F6F7FB"));
+        bg.setColor(Color.parseColor(dark ? "#96181A24" : "#AEF5F7FC"));
         bg.setCornerRadius(dp(radiusDp));
-        bg.setStroke(Math.max(1, dp(1)), Color.parseColor(dark ? "#36FFFFFF" : "#22000000"));
+        bg.setStroke(Math.max(1, dp(1)), Color.parseColor(dark ? "#4CFFFFFF" : "#44FFFFFF"));
         return bg;
     }
 
@@ -709,12 +806,12 @@ public class MacMenuBarService extends AccessibilityService {
         boolean dark = isDarkTheme();
         GradientDrawable bg = new GradientDrawable();
         if (active) {
-            bg.setColor(Color.parseColor("#FF0A84FF"));
+            bg.setColor(Color.parseColor("#E60A84FF"));
         } else {
-            bg.setColor(Color.parseColor(dark ? "#1AFFFFFF" : "#12000000"));
+            bg.setColor(Color.parseColor(dark ? "#24FFFFFF" : "#34FFFFFF"));
         }
         bg.setCornerRadius(dp(radiusDp));
-        bg.setStroke(Math.max(1, dp(0.7f)), Color.parseColor(dark ? "#1EFFFFFF" : "#14000000"));
+        bg.setStroke(Math.max(1, dp(0.8f)), Color.parseColor(dark ? "#2EFFFFFF" : "#22000000"));
         return bg;
     }
 
@@ -744,8 +841,6 @@ public class MacMenuBarService extends AccessibilityService {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(6), dp(6), dp(6), dp(6));
-        panel.setBackground(makeGlassPanelDrawable(12));
-        panel.setElevation(dp(14));
 
         int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -761,42 +856,107 @@ public class MacMenuBarService extends AccessibilityService {
         lp.x = dp(xDp);
         lp.y = (barParams != null ? barParams.height : dp(28)) + dp(4);
 
-        panel.setOnTouchListener((v, ev) -> {
-            if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
-                dismissPopup();
-                return true;
-            }
-            return false;
-        });
-
         activeOverlayView = panel;
         activeOverlayParams = lp;
         return panel;
     }
 
-    private void attachOverlay(View view, WindowManager.LayoutParams lp, String tag) {
-        activeOverlayView = view;
-        activeOverlayParams = lp;
+    private void attachGlassOverlay(View content, int widthPx, int heightPx, int gravity,
+                                    int xPx, int yPx, Drawable winBg, int bgBlurRadiusPx,
+                                    boolean focusable, boolean dimBackdrop, int backdropBlurPx,
+                                    float dimAmount, String tag) {
         activePopupTag = tag;
         try {
-            wm.addView(view, lp);
+            Dialog dlg = createGlassOverlayDialog(
+                    content, widthPx, heightPx, gravity, xPx, yPx,
+                    winBg, bgBlurRadiusPx, focusable, true,
+                    dimBackdrop, backdropBlurPx, dimAmount);
+            dlg.setOnDismissListener(d -> {
+                if (activeOverlayDialog == d) {
+                    activeOverlayDialog = null;
+                    activeOverlayView = null;
+                    activeOverlayParams = null;
+                    activePopupTag = null;
+                    isOverlayAttached = false;
+                }
+            });
+            Window w = dlg.getWindow();
+            if (w != null && focusable) {
+                w.setSoftInputMode("spotlight".equals(tag)
+                        ? WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                        : WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+            }
+            if (w != null && "launchpad".equals(tag)) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+            }
+            activeOverlayDialog = dlg;
+            activeOverlayView = content;
+            dlg.show();
             isOverlayAttached = true;
         } catch (Throwable t) {
-            Log.e(TAG, "overlay addView failed (" + tag + ")", t);
+            Log.e(TAG, "attachGlassOverlay failed (" + tag + ")", t);
+        }
+    }
+
+    private void attachOverlay(View view, WindowManager.LayoutParams lp, String tag) {
+        boolean focusable = (lp.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0;
+        boolean dim = (lp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0;
+        int backdropBlur = 0;
+        if (Build.VERSION.SDK_INT >= 31 && (lp.flags & WindowManager.LayoutParams.FLAG_BLUR_BEHIND) != 0) {
+            try { backdropBlur = lp.getBlurBehindRadius(); } catch (Throwable ignored) {}
+        }
+        Drawable winBg = view.getBackground();
+        int scopedBlur = 78;
+        if ("launchpad".equals(tag)) {
+            scopedBlur = 0; // Launchpad uses full-screen backdropBlur=56
+        } else if ("cc".equals(tag)) {
+            scopedBlur = 84;
+            if (winBg == null) winBg = makeGlassPanelDrawable(18);
+            view.setBackground(null);
+        } else if ("spotlight".equals(tag) || "about".equals(tag)) {
+            scopedBlur = 88;
+            if (winBg == null) winBg = makeGlassPanelDrawable(18);
+            view.setBackground(null);
+        } else {
+            if (winBg == null) winBg = makeGlassPanelDrawable(14);
+            view.setBackground(null);
+        }
+        if ("launchpad".equals(tag)) {
+            Drawable lpBg = view.getBackground();
+            view.setBackground(null);
+            attachGlassOverlay(view, lp.width, lp.height, lp.gravity, lp.x, lp.y,
+                    lpBg, 0, focusable, true, 56, 0.16f, tag);
+        } else {
+            attachGlassOverlay(view, lp.width, lp.height, lp.gravity, lp.x, lp.y,
+                    winBg, scopedBlur, focusable, dim, backdropBlur, dim ? lp.dimAmount : 0f, tag);
         }
     }
 
     private void showDropdownPopup() {
         if (activeOverlayView != null && activeOverlayParams != null) {
-            attachOverlay(activeOverlayView, activeOverlayParams, activePopupTag);
+            attachGlassOverlay(
+                    activeOverlayView,
+                    activeOverlayParams.width,
+                    activeOverlayParams.height,
+                    activeOverlayParams.gravity,
+                    activeOverlayParams.x,
+                    activeOverlayParams.y,
+                    makeGlassPanelDrawable(13),
+                    76,
+                    false, false, 0, 0f,
+                    activePopupTag);
         }
     }
 
     private void dismissPopup() {
-        if (isOverlayAttached && activeOverlayView != null) {
+        if (activeOverlayDialog != null) {
+            Dialog d = activeOverlayDialog;
+            activeOverlayDialog = null;
+            try { if (d.isShowing()) d.dismiss(); } catch (Throwable ignored) {}
+        } else if (isOverlayAttached && activeOverlayView != null) {
             try { wm.removeView(activeOverlayView); } catch (Throwable ignored) {}
-            isOverlayAttached = false;
         }
+        isOverlayAttached = false;
         activeOverlayView = null;
         activeOverlayParams = null;
         activePopupTag = null;
@@ -1857,8 +2017,6 @@ public class MacMenuBarService extends AccessibilityService {
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setPadding(dp(12), dp(10), dp(10), dp(10));
-        card.setBackground(makeGlassPanelDrawable(14));
-        card.setElevation(dp(18));
         card.setClickable(true);
 
         if (item.icon != null) {
@@ -1919,26 +2077,21 @@ public class MacMenuBarService extends AccessibilityService {
             MacNotificationListener.openNotification(this, item);
         });
 
-        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
-        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                dp(344),
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                type,
-                flags,
-                PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.END;
-        lp.x = dp(12);
-        lp.y = (barParams != null ? barParams.height : dp(28)) + dp(10);
-
-        card.setAlpha(0f);
-        card.setTranslationY(-dp(12));
+        int yPx = (barParams != null ? barParams.height : dp(28)) + dp(10);
         try {
-            wm.addView(card, lp);
+            Dialog dlg = createGlassOverlayDialog(
+                    card,
+                    dp(344),
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END,
+                    dp(12), yPx,
+                    makeGlassPanelDrawable(16),
+                    76,
+                    false, false, false, 0, 0f);
+            activeBannerDialog = dlg;
             activeBannerView = card;
+            dlg.show();
             isBannerAttached = true;
-            card.animate().alpha(1f).translationY(0f).setDuration(220).start();
             handler.removeCallbacks(bannerAutoHide);
             handler.postDelayed(bannerAutoHide, 5500);
         } catch (Throwable t) {
@@ -1948,11 +2101,15 @@ public class MacMenuBarService extends AccessibilityService {
 
     private void dismissNotificationBanner() {
         handler.removeCallbacks(bannerAutoHide);
-        if (isBannerAttached && activeBannerView != null) {
+        if (activeBannerDialog != null) {
+            Dialog d = activeBannerDialog;
+            activeBannerDialog = null;
+            try { if (d.isShowing()) d.dismiss(); } catch (Throwable ignored) {}
+        } else if (isBannerAttached && activeBannerView != null) {
             try { wm.removeView(activeBannerView); } catch (Throwable ignored) {}
-            isBannerAttached = false;
-            activeBannerView = null;
         }
+        isBannerAttached = false;
+        activeBannerView = null;
     }
 
     private void toggleNotificationCenterDrawer() {
@@ -2208,7 +2365,9 @@ public class MacMenuBarService extends AccessibilityService {
                 int wantH = dp(cfg.densityDpi <= 380 ? 28 : 26);
                 if (barParams.height != wantH) {
                     barParams.height = wantH;
-                    if (isBarAttached && barRoot != null) {
+                    if (barDialog != null && barDialog.getWindow() != null) {
+                        barDialog.getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT, wantH);
+                    } else if (isBarAttached && barRoot != null) {
                         try { wm.updateViewLayout(barRoot, barParams); } catch (Throwable ignored) {}
                     }
                 }
@@ -2360,7 +2519,11 @@ public class MacMenuBarService extends AccessibilityService {
         try { getContentResolver().unregisterContentObserver(pcModeObserver); } catch (Throwable ignored) {}
         dismissPopup();
         dismissNotificationBanner();
-        if (isBarAttached && barRoot != null) {
+        if (barDialog != null) {
+            try { if (barDialog.isShowing()) barDialog.dismiss(); } catch (Throwable ignored) {}
+            barDialog = null;
+            isBarAttached = false;
+        } else if (isBarAttached && barRoot != null) {
             try { wm.removeView(barRoot); } catch (Throwable ignored) {}
             isBarAttached = false;
         }
