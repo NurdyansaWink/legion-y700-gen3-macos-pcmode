@@ -40,25 +40,29 @@ Modifikasi systemless untuk mengubah **PC Mode** pada **Lenovo Legion Tab Y700 G
 
 Tangkapan layar asli langsung dari Lenovo Legion Tab Y700 Gen 3 (`TB321FU`, `2560 × 1600`, `360 dpi` PC Mode dan `440 dpi` Mode Tablet).
 
-| Desktop PC Mode (`360 dpi`, Freeform & Finder Status Bar) | Popover macOS Control Center (Kanan-Atas) |
+| Fullscreen macOS Launchpad (GPU Blur + Search Pill) | macOS Quick Look & Floating Notification Banner |
 |---|---|
-| ![Desktop PC Mode Overview](docs/screenshots/01_desktop_overview_360dpi.png) | ![macOS Control Center Popover](docs/screenshots/07_control_center_popover.png) |
+| ![Fullscreen macOS Launchpad](docs/screenshots/10_launchpad_fullscreen_blur.png) | ![Quick Look & Notification Banner](docs/screenshots/11_notification_banner_macos.png) |
 
-| Spotlight Search Modal (GPU Blur + Kalkulator Inline) | Dialog Kaca About This Legion (Adreno 750 Blur) |
+| Finder Quick Look Preview (`Spacebar` / Tombol Mata) | Desktop PC Mode (`360 dpi`, Freeform & Finder Status Bar) |
 |---|---|
-| ![Spotlight Search Modal](docs/screenshots/08_spotlight_search_modal.png) | ![About This Legion Modal](docs/screenshots/09_about_this_legion.png) |
+| ![Finder Quick Look Preview](docs/screenshots/12_finder_quicklook_preview.png) | ![Desktop PC Mode Overview](docs/screenshots/01_desktop_overview_360dpi.png) |
 
-| Material Files Maximized (Traffic Lights + Status Bar) | Material Files Gaya Nautilus / Finder (Freeform) |
+| Popover macOS Control Center (Kanan-Atas) | Spotlight Search Modal (GPU Blur + Kalkulator Inline) |
 |---|---|
-| ![Finder Maximized](docs/screenshots/03_finder_nautilus_maximized.png) | ![Finder Nautilus Freeform](docs/screenshots/02_finder_nautilus_freeform.png) |
+| ![macOS Control Center Popover](docs/screenshots/07_control_center_popover.png) | ![Spotlight Search Modal](docs/screenshots/08_spotlight_search_modal.png) |
 
-| Dropdown `View` Top Menu Bar (Pemilih Skala DPI) | Mode PC Portrait (`1600 × 2560`, Rotasi 4-Arah) |
+| Dialog Kaca About This Legion (Adreno 750 Blur) | Material Files Maximized (Traffic Lights + Status Bar) |
 |---|---|
-| ![Menu Bar View DPI Picker](docs/screenshots/04_menubar_view_dpi_picker.png) | ![Portrait PC Mode](docs/screenshots/05_portrait_pcmode.png) |
+| ![About This Legion Modal](docs/screenshots/09_about_this_legion.png) | ![Finder Maximized](docs/screenshots/03_finder_nautilus_maximized.png) |
 
-| Isolasi Mode Tablet (`440 dpi`, Tampilan Standar) | |
+| Material Files Gaya Nautilus / Finder (Freeform) | Dropdown `View` Top Menu Bar (Pemilih Skala DPI) |
 |---|---|
-| ![Tablet Mode Isolation](docs/screenshots/06_tablet_mode_isolation.png) | |
+| ![Finder Nautilus Freeform](docs/screenshots/02_finder_nautilus_freeform.png) | ![Menu Bar View DPI Picker](docs/screenshots/04_menubar_view_dpi_picker.png) |
+
+| Mode PC Portrait (`1600 × 2560`, Rotasi 4-Arah) | Isolasi Mode Tablet (`440 dpi`, Tampilan Standar) |
+|---|---|
+| ![Portrait PC Mode](docs/screenshots/05_portrait_pcmode.png) | ![Tablet Mode Isolation](docs/screenshots/06_tablet_mode_isolation.png) |
 
 ---
 
@@ -66,10 +70,10 @@ Tangkapan layar asli langsung dari Lenovo Legion Tab Y700 Gen 3 (`TB321FU`, `256
 
 * **Rotasi Portrait & 4-Arah di PC Mode:** Menghapus penguncian lanskap ZUI pada `DisplayContent.getOrientation` dan `PcModeBlackAnimation.fixOrientation`, sambil tetap menjaga game lanskap layar penuh dan monitor eksternal DisplayPort.
 * **Traffic Lights di Kiri, Hover Glyphs & Sequoia Window Tiling:** Menempatkan `[Close, Minimize, Maximize]` di sisi kiri dengan simbol hover serentak (`×`, `−`, `⤢`), default Freeform aman dari Menu Bar dan Dock, Traffic Lights tetap tampil saat Maximized, serta menu tekan-tahan tombol Hijau (`Tile Left/Right Half`, `Fill Safe Desktop`, `Center Window`) via WM Shell `WindowContainerTransaction`.
-* **Floating Glass Dock Tanpa Duplikasi:** Ukuran ikon seragam `36dp` di tengah layar (Landscape dan Portrait) dengan ikon **Finder** permanen berindikator titik aktif (tanpa duplikasi ikon Material Files), **Launchpad**, permukaan kaca adaptif Light/Dark, serta efek perbesaran halus (`1.15x`) dan tooltip saat kursor melayang.
-* **SurfaceFlinger GPU Blur, Spotlight, Control Center & About Dialog (`MacMenuBarCompanion v2.2.0`):** Mengaktifkan hardware GPU blur native Snapdragon 8 Gen 3 (`ro.surface_flinger.supports_background_blur=1`), adaptasi otomatis tema Light/Dark, **Spotlight Search** melayang ber-blur (pencarian aplikasi instan + kalkulator inline + perintah cepat), popover **Control Center** kanan-atas (`Wi-Fi`, `Bluetooth`, `Auto-Rotate`, `Dark Mode`, slider Display & Sound, pemilih DPI `340..440`, toggle Stylus Pill), dan kartu spesifikasi **About This Legion**.
+* **Floating Glass Dock Tanpa Duplikasi & Fullscreen Launchpad:** Ukuran ikon seragam `36dp` di tengah layar (Landscape dan Portrait) dengan ikon **Finder** permanen berindikator titik aktif (tanpa duplikasi ikon Material Files), hover magnification (`1.15x`) + tooltip, serta tombol **Launchpad** yang membuka grid aplikasi kaca ber-blur layar penuh (`6` kolom Landscape / `4` Portrait + bilah pencarian atas).
+* **SurfaceFlinger GPU Blur, Spotlight, Control Center, Notification Banners & About Dialog (`MacMenuBarCompanion v2.3.0`):** Mengaktifkan hardware GPU blur native Snapdragon 8 Gen 3 (`ro.surface_flinger.supports_background_blur=1`), adaptasi otomatis tema Light/Dark, **Spotlight Search** ber-blur (pencarian aplikasi instan + kalkulator inline + perintah cepat), popover **Control Center** kanan-atas, **Notification Banners** melayang kanan-atas & **Notification Center Drawer** khusus PC Mode (via `MacNotificationListener`), dan kartu spesifikasi **About This Legion**. Pintasan keyboard fisik tetap standar bawaan Android/Windows tanpa remapping `Cmd`.
 * **Auto-DPI Universal (`360 dpi` ↔ `440 dpi`) & Auto-Hide Tombol Stylus:** Otomatis beralih ke `360 dpi` (`1138 × 711dp`, `sw711dp`) dan menyembunyikan tombol stylus tepi kanan (`pen_floating_all=0`) saat masuk PC Mode, lalu memulihkan `440 dpi` dan `pen_floating_all=1` di Mode Tablet.
-* **Material Files Gaya GNOME Nautilus / macOS Finder (Khusus PC Mode):** Mengaktifkan *split-pane* native `PersistentDrawerLayout` (sidebar kiri permanen `206dp`), headerbar bersih 1 baris `44dp` dengan 3 tombol vektor (`‹`, `+`, `⊞/☰`), *Pathbar Pill* GTK4, menonaktifkan FAB `+` mobile, folder biru macOS `48 × 39dp` (`3–8` kolom), List View `46dp`, serta **Finder Bottom Status Bar** (`jumlah item · sisa penyimpanan`). Saat keluar ke Mode Tablet, Material Files kembali 100% normal.
+* **Material Files Gaya GNOME Nautilus / macOS Finder + Quick Look & Klik-Kanan (`ZuiMacOSHook v2.5.0`, Khusus PC Mode):** Mengaktifkan *split-pane* native `PersistentDrawerLayout` (sidebar kiri permanen `206dp`), headerbar bersih 1 baris `44dp` dengan 4 tombol vektor (`‹`, `+`, `⊞/☰`, `👁` Quick Look), *Pathbar Pill* GTK4, menonaktifkan FAB `+` mobile, folder biru macOS `48 × 39dp` (`3–8` kolom), List View `46dp`, **Finder Bottom Status Bar** (`jumlah item · sisa penyimpanan`), **Menu Konteks Klik-Kanan Mouse** (`BUTTON_SECONDARY`), serta **Quick Look** (`Spacebar` atau tombol mata) untuk pratinjau cepat gambar, PDF (`PdfRenderer`), dan teks/kode monospace. Saat keluar ke Mode Tablet, Material Files kembali 100% normal.
 * **Tipografi & 18 State Kursor macOS:** 18 bobot font **Inter** (`SIL OFL 1.1`) dan 18 state vektor kursor macOS (`arrow`, `hand`, `text`, `grab`, `grabbing`, 4 arah resize, `all_scroll`, `crosshair`, `copy`, `alias`, `context_menu`, `nodrop`, `help`, `zoom_in`, `zoom_out`; `20/20` idmap framework).
 * **Aman bagi Play Integrity & Banking:** Scope Vector dibatasi ketat pada 3 paket (`system`, `com.android.systemui`, `me.zhanghai.android.files`) tanpa menyentuh aplikasi perbankan atau game.
 
@@ -91,11 +95,11 @@ cd legion-y700-gen3-macos-pcmode
 ### Jalur 2: Pemasangan Manual Langsung di Tablet (Tanpa PC)
 
 1. Unduh 3 berkas berikut dari halaman **GitHub Releases** dan verifikasi `SHA256SUMS.txt`:
-   * `zui_macos_pcmode_v1.3.0.zip`
-   * `ZuiMacOSHook_v2.4.0.apk`
-   * `MacMenuBarCompanion_v2.2.0.apk`
-2. Buka **Magisk Manager** → **Modul** → **Pasang dari penyimpanan** → pilih `zui_macos_pcmode_v1.3.0.zip` (jangan reboot dulu).
-3. Pasang `ZuiMacOSHook_v2.4.0.apk` dan `MacMenuBarCompanion_v2.2.0.apk`.
+   * `zui_macos_pcmode_v1.4.0.zip`
+   * `ZuiMacOSHook_v2.5.0.apk`
+   * `MacMenuBarCompanion_v2.3.0.apk`
+2. Buka **Magisk Manager** → **Modul** → **Pasang dari penyimpanan** → pilih `zui_macos_pcmode_v1.4.0.zip` (jangan reboot dulu).
+3. Pasang `ZuiMacOSHook_v2.5.0.apk` dan `MacMenuBarCompanion_v2.3.0.apk`.
 4. Buka **Vector / LSPosed Manager** → aktifkan **Legion macOS PC Hook** → centang **HANYA** 3 scope berikut:
    * `System Framework` (`system`)
    * `System UI` (`com.android.systemui`)
