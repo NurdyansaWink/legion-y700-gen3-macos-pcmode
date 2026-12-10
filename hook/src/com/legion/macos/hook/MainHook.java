@@ -2,9 +2,11 @@ package com.legion.macos.hook;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -40,6 +42,7 @@ import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
+import android.util.SparseArray;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -83,6 +86,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "ZuiMacOSHook";
+    private static final String ACTION_TOGGLE_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
+    private static final String ACTION_TOGGLE_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
     private static final int TAG_WINDOW_DONE = 0x5A4D0001;
@@ -108,25 +113,26 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile File sLastHoveredFile = null;
     private static volatile Dialog sActiveQuickLookDialog = null;
     private static volatile boolean sPcObserverRegistered = false;
+    private static volatile boolean sPcPanelBridgeRegistered = false;
     private static volatile Class<?> sOvDesktopCls = null;
     private static volatile Class<?> sOvcPcModeUtilsCls = null;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.0: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.6.1: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.0: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.6.1: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.6.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.6.1: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1085,6 +1091,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         View v = (View) param.thisObject;
                         if (sSysUiContext == null) sSysUiContext = v.getContext().getApplicationContext();
+                        ensurePcPanelBridgeRegistered(sSysUiContext, cl);
                         if (isPcMode(v.getContext())) {
                             v.post(() -> {
                                 try { stylePcDockTree(v); } catch (Throwable ignored) {}
@@ -1100,6 +1107,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         View v = (View) param.thisObject;
                         if (sSysUiContext == null) sSysUiContext = v.getContext().getApplicationContext();
+                        ensurePcPanelBridgeRegistered(sSysUiContext, cl);
                         v.postDelayed(() -> {
                             try {
                                 if (isPcMode(v.getContext())) stylePcDockTree(v);
@@ -1108,7 +1116,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 });
             }
-            XposedBridge.log(TAG + ": Hooked WorkNavLayout & NavigationBarInflaterView (macOS Finder Dock v2.4)");
+            XposedBridge.log(TAG + ": Hooked WorkNavLayout & NavigationBarInflaterView (macOS Finder Dock + PC Quick Panel Bridge v2.6.1)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + " hookPcDock err: " + t);
         }
@@ -1182,6 +1190,78 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " WorkNavBaseAdapter hook err: " + t);
+        }
+    }
+
+    // Bridge ZUI 17.5's native floating PC Mode Quick Panel (NavPanelManager) and Notification
+    // Panel (ZuiCoreImpl) so MacMenuBarCompanion never invokes the stuck Tablet NotificationShade.
+    private void ensurePcPanelBridgeRegistered(Context ctx, ClassLoader cl) {
+        if (sPcPanelBridgeRegistered || ctx == null) return;
+        sPcPanelBridgeRegistered = true;
+        try {
+            final Context appCtx = ctx.getApplicationContext();
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(ACTION_TOGGLE_PC_QUICK_PANEL);
+            filter.addAction(ACTION_TOGGLE_PC_NOTIF_PANEL);
+            BroadcastReceiver rx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    if (intent == null || !isPcMode(appCtx)) return;
+                    final String act = intent.getAction();
+                    new Handler(Looper.getMainLooper()).post(() -> {
+                        try {
+                            Class<?> pcMgrCls = XposedHelpers.findClassIfExists(
+                                    "com.android.systemui.pcmode.PcModeManager", cl);
+                            if (pcMgrCls == null) return;
+                            Object mgr = XposedHelpers.callStaticMethod(pcMgrCls, "getInstance");
+                            if (mgr == null) return;
+                            Object infosObj = XposedHelpers.getObjectField(mgr, "mNavFmInfos");
+                            if (!(infosObj instanceof SparseArray<?>)) return;
+                            SparseArray<?> infos = (SparseArray<?>) infosObj;
+                            Object bean = infos.get(0);
+                            if (bean == null && infos.size() > 0) bean = infos.valueAt(0);
+                            if (bean == null) return;
+
+                            if (ACTION_TOGGLE_PC_QUICK_PANEL.equals(act)) {
+                                Object panelMgr = XposedHelpers.getObjectField(bean, "mNavPanelManager");
+                                if (panelMgr != null) {
+                                    XposedHelpers.callMethod(panelMgr, "switchPanelWin");
+                                    XposedBridge.log(TAG + ": Toggled native ZUI PC Mode Quick Panel (NavPanelManager)");
+                                }
+                            } else if (ACTION_TOGGLE_PC_NOTIF_PANEL.equals(act)) {
+                                Object navBar = XposedHelpers.getObjectField(bean, "mNavBarFm");
+                                if (navBar != null) {
+                                    Object lazy = XposedHelpers.getObjectField(navBar, "mCentralSurfacesOptionalLazy");
+                                    Object opt = (lazy != null) ? XposedHelpers.callMethod(lazy, "get") : null;
+                                    Object cs = (opt != null && Boolean.TRUE.equals(XposedHelpers.callMethod(opt, "isPresent")))
+                                            ? XposedHelpers.callMethod(opt, "get") : null;
+                                    Object zuiCore = (cs != null)
+                                            ? XposedHelpers.getObjectField(cs, "mZuiCoreImpl") : null;
+                                    if (zuiCore != null) {
+                                        Context navCtx = null;
+                                        try { navCtx = (Context) XposedHelpers.getObjectField(navBar, "mContext"); } catch (Throwable ignored) {}
+                                        XposedHelpers.callMethod(zuiCore,
+                                                "showZuiNotificationListNormalWindowView",
+                                                navCtx != null ? navCtx : appCtx);
+                                        XposedBridge.log(TAG + ": Opened native ZUI PC Mode Notification List Window");
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " PC panel bridge err (" + act + "): " + t);
+                        }
+                    });
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                appCtx.registerReceiver(rx, filter);
+            }
+            XposedBridge.log(TAG + ": Registered ZUI PC Mode Quick Panel & Notification Panel bridge receiver");
+        } catch (Throwable t) {
+            sPcPanelBridgeRegistered = false;
+            XposedBridge.log(TAG + " ensurePcPanelBridgeRegistered err: " + t);
         }
     }
 

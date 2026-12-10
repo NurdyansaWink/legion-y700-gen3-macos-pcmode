@@ -92,7 +92,9 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.0 / Bar v2.4.3";
+    private static final String SUITE_VERSION = "v1.4.1 / Hook v2.6.1 / Bar v2.4.4";
+    private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
+    private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
@@ -292,7 +294,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.4.3 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
+        Log.i(TAG, "MacMenuBarService v2.4.4 connected (Scoped Frosted Glass Blur + Launchpad + Notifications + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -1264,9 +1266,9 @@ public class MacMenuBarService extends AccessibilityService {
             dismissPopup();
             toggleControlCenterPopover();
         }), makeWeightedLp(0, 1f, 0, 0, dp(8), 0));
-        utilRow.addView(makeControlTile("Quick Panel", "ZUI Native ↗", false, () -> {
+        utilRow.addView(makeControlTile("Quick Panel", "ZUI PC Panel ↗", false, () -> {
             dismissPopup();
-            performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS);
+            openZuiPcQuickPanel();
         }), makeWeightedLp(0, 1f, 0, 0, 0, 0));
         root.addView(utilRow, utilLp);
 
@@ -2235,9 +2237,9 @@ public class MacMenuBarService extends AccessibilityService {
 
         refreshNotificationCenterList();
 
-        // Bottom link to native Android Notification Shade
+        // Bottom link to native ZUI PC Mode Notification List Window (avoids stuck Tablet NotificationShade)
         TextView shadeLink = new TextView(this);
-        shadeLink.setText("Android Notification Shade ↗");
+        shadeLink.setText("ZUI Notification Panel ↗");
         shadeLink.setGravity(Gravity.CENTER);
         shadeLink.setTextColor(fgMuted);
         shadeLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -2245,7 +2247,7 @@ public class MacMenuBarService extends AccessibilityService {
         shadeLink.setBackground(makeSubCardDrawable(9, false));
         shadeLink.setOnClickListener(v -> {
             dismissPopup();
-            performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
+            openZuiPcNotificationPanel();
         });
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sLp.topMargin = dp(10);
@@ -2365,6 +2367,28 @@ public class MacMenuBarService extends AccessibilityService {
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             cLp.bottomMargin = dp(7);
             notifCenterListBox.addView(card, cLp);
+        }
+    }
+
+    private void openZuiPcQuickPanel() {
+        try {
+            // Route through ZuiMacOSHook inside SystemUI to open ZUI's floating NavPanelManager
+            // instead of GLOBAL_ACTION_QUICK_SETTINGS, which opens the stuck non-focusable Tablet shade.
+            Intent i = new Intent(ACTION_ZUI_PC_QUICK_PANEL);
+            i.setPackage("com.android.systemui");
+            sendBroadcast(i);
+        } catch (Throwable t) {
+            Log.w(TAG, "openZuiPcQuickPanel err", t);
+        }
+    }
+
+    private void openZuiPcNotificationPanel() {
+        try {
+            Intent i = new Intent(ACTION_ZUI_PC_NOTIF_PANEL);
+            i.setPackage("com.android.systemui");
+            sendBroadcast(i);
+        } catch (Throwable t) {
+            Log.w(TAG, "openZuiPcNotificationPanel err", t);
         }
     }
 
