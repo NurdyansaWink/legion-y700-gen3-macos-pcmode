@@ -43,6 +43,7 @@ rm -rf /data/adb/modules/zui_macos_pcmode /data/system/package_cache/*
 
 echo "[3/4] Disabling Vector hook & uninstalling companion APKs..."
 "${ADB[@]}" shell "su -c '
+cmd notification disallow_listener com.legion.macos.menubar/com.legion.macos.menubar.MacNotificationListener 0 2>/dev/null || true
 if [ -x /data/adb/modules/zygisk_vector/cli ]; then
     /data/adb/modules/zygisk_vector/cli modules disable com.legion.macos.hook 2>/dev/null || true
 fi

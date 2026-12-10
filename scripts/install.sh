@@ -119,6 +119,7 @@ elif ! echo \"\$CUR\" | grep -q \"\$SVC\"; then
     settings put secure enabled_accessibility_services \"\$CUR:\$SVC\"
 fi
 settings put secure accessibility_enabled 1
+cmd notification allow_listener com.legion.macos.menubar/com.legion.macos.menubar.MacNotificationListener 0 2>/dev/null || true
 '"
 
 echo "[DONE] Installation complete."
