@@ -114,19 +114,19 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.5.0: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.6.0: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.5.0: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.6.0: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.5.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Quick Look)");
+            XposedBridge.log(TAG + " v2.6.0: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
         }
     }
@@ -1366,12 +1366,16 @@ public class MainHook implements IXposedHookLoadPackage {
     private void applyFloatingGlassDock(Context ctx, View dock) {
         boolean dark = isDarkTheme(ctx);
         GradientDrawable pill = new GradientDrawable();
-        pill.setColor(Color.parseColor(dark ? "#B81B1C22" : "#CCF2F3F7"));
+        pill.setColor(Color.parseColor(dark ? "#7A181A22" : "#9CF2F4FA"));
         pill.setCornerRadius(dp(ctx, 20));
-        pill.setStroke(dp(ctx, 1), Color.parseColor(dark ? "#40FFFFFF" : "#35000000"));
+        pill.setStroke(Math.max(1, dp(ctx, 1)), Color.parseColor(dark ? "#54FFFFFF" : "#55FFFFFF"));
         dock.setBackground(pill);
         dock.setElevation(dp(ctx, 14));
         dock.setPadding(dp(ctx, 12), dp(ctx, 3), dp(ctx, 12), dp(ctx, 3));
+
+        // Upgrade Floating Dock pill to real Adreno 750 BackgroundBlurDrawable once attached to Window
+        dock.post(() -> applyDockHardwareBlur(ctx, dock, dark));
+        dock.postDelayed(() -> applyDockHardwareBlur(ctx, dock, dark), 350);
 
         if (dock instanceof LinearLayout) {
             LinearLayout dg = (LinearLayout) dock;
@@ -1484,6 +1488,29 @@ public class MainHook implements IXposedHookLoadPackage {
                 ((LinearLayout) dock.getParent()).setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
             }
         }
+    }
+
+    private void applyDockHardwareBlur(Context ctx, View dock, boolean dark) {
+        if (dock == null || !dock.isAttachedToWindow()) return;
+        try {
+            Object vri = XposedHelpers.callMethod(dock, "getViewRootImpl");
+            if (vri == null) return;
+            Drawable blurBg = (Drawable) XposedHelpers.callMethod(vri, "createBackgroundBlurDrawable");
+            if (blurBg == null) return;
+            int blurPx = dp(ctx, 32); // ~72px native Kawase frosted glass at 360dpi
+            float radiusPx = dp(ctx, 20);
+            XposedHelpers.callMethod(blurBg, "setBlurRadius", blurPx);
+            XposedHelpers.callMethod(blurBg, "setCornerRadius", radiusPx);
+            XposedHelpers.callMethod(blurBg, "setColor", Color.parseColor(dark ? "#66161820" : "#88F4F6FC"));
+
+            GradientDrawable rim = new GradientDrawable();
+            rim.setColor(Color.TRANSPARENT);
+            rim.setCornerRadius(radiusPx);
+            rim.setStroke(Math.max(1, dp(ctx, 1.1f)), Color.parseColor(dark ? "#54FFFFFF" : "#68FFFFFF"));
+
+            dock.setBackground(new LayerDrawable(new Drawable[]{blurBg, rim}));
+            dock.invalidate();
+        } catch (Throwable ignored) {}
     }
 
     // =========================================================================
@@ -2956,10 +2983,10 @@ public class MainHook implements IXposedHookLoadPackage {
             boolean dark = isDarkTheme(act);
             int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
             int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
-            int bgCard = Color.parseColor(dark ? "#F41C1E25" : "#F8F7F8FC");
-            int border = Color.parseColor(dark ? "#36FFFFFF" : "#22000000");
+            int bgCard = Color.parseColor(dark ? "#9E181A24" : "#B4F5F7FC");
+            int border = Color.parseColor(dark ? "#4EFFFFFF" : "#44FFFFFF");
 
-            Dialog dlg = new Dialog(act);
+            Dialog dlg = new Dialog(act, android.R.style.Theme_Translucent_NoTitleBar);
             dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
             dlg.setCanceledOnTouchOutside(true);
 
@@ -2967,9 +2994,8 @@ public class MainHook implements IXposedHookLoadPackage {
             root.setOrientation(LinearLayout.VERTICAL);
             GradientDrawable cardBg = new GradientDrawable();
             cardBg.setColor(bgCard);
-            cardBg.setCornerRadius(dp(act, 14));
+            cardBg.setCornerRadius(dp(act, 16));
             cardBg.setStroke(Math.max(1, dp(act, 1)), border);
-            root.setBackground(cardBg);
 
             // Titlebar: macOS red close dot + centered filename + metadata
             LinearLayout titleBar = new LinearLayout(act);
@@ -3140,17 +3166,23 @@ public class MainHook implements IXposedHookLoadPackage {
 
             Window win = dlg.getWindow();
             if (win != null) {
-                win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                win.setFormat(PixelFormat.TRANSLUCENT);
+                if (Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        win.setBackgroundBlurRadius(84);
+                    } catch (Throwable ignored) {}
+                }
+                win.setBackgroundDrawable(cardBg);
                 DisplayMetrics dm = act.getResources().getDisplayMetrics();
                 int w = Math.min(dp(act, 640), (int) (dm.widthPixels * 0.86f));
                 win.setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
                 WindowManager.LayoutParams lp = win.getAttributes();
                 lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
-                lp.dimAmount = 0.28f;
+                lp.dimAmount = 0.20f;
                 if (Build.VERSION.SDK_INT >= 31) {
                     try {
                         lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
-                        lp.setBlurBehindRadius(28);
+                        lp.setBlurBehindRadius(22);
                     } catch (Throwable ignored) {}
                 }
                 win.setAttributes(lp);
