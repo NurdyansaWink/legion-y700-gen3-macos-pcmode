@@ -87,7 +87,10 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.3.0 / Hook v2.4.0 / Bar v2.2.0";
+    private static final String SUITE_VERSION = "v1.4.0 / Hook v2.5.0 / Bar v2.3.0";
+    public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
+    public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
+    public static final String ACTION_TOGGLE_NOTIF_CENTER = "com.legion.macos.menubar.ACTION_TOGGLE_NOTIF_CENTER";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String CLS_MATERIAL_FILES = "me.zhanghai.android.files.filelist.FileListActivity";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
@@ -108,6 +111,11 @@ public class MacMenuBarService extends AccessibilityService {
     private WindowManager.LayoutParams activeOverlayParams;
     private String activePopupTag = null;
     private boolean isOverlayAttached = false;
+
+    private View activeBannerView;
+    private boolean isBannerAttached = false;
+    private final Runnable bannerAutoHide = this::dismissNotificationBanner;
+    private LinearLayout notifCenterListBox;
 
     private AppleLogoView appleLogoView;
     private SpotlightIconView spotlightIconView;
@@ -162,6 +170,12 @@ public class MacMenuBarService extends AccessibilityService {
             } else if (Intent.ACTION_USER_PRESENT.equals(act) || Intent.ACTION_SCREEN_OFF.equals(act) || Intent.ACTION_SCREEN_ON.equals(act)) {
                 refreshPcModeVisibility();
                 refreshActiveAppFromWindows(null);
+            } else if (ACTION_TOGGLE_LAUNCHPAD.equals(act)) {
+                if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleLaunchpadOverlay);
+            } else if (ACTION_TOGGLE_SPOTLIGHT.equals(act)) {
+                if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleSpotlightModal);
+            } else if (ACTION_TOGGLE_NOTIF_CENTER.equals(act)) {
+                if (isPcModeActive()) handler.post(MacMenuBarService.this::toggleNotificationCenterDrawer);
             }
         }
     };
@@ -223,7 +237,31 @@ public class MacMenuBarService extends AccessibilityService {
         f.addAction(Intent.ACTION_USER_PRESENT);
         f.addAction(Intent.ACTION_SCREEN_OFF);
         f.addAction(Intent.ACTION_SCREEN_ON);
-        registerReceiver(sysReceiver, f);
+        f.addAction(ACTION_TOGGLE_LAUNCHPAD);
+        f.addAction(ACTION_TOGGLE_SPOTLIGHT);
+        f.addAction(ACTION_TOGGLE_NOTIF_CENTER);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(sysReceiver, f, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(sysReceiver, f);
+        }
+
+        MacNotificationListener.setCallback(new MacNotificationListener.Callback() {
+            @Override
+            public void onNotificationPostedUi(MacNotificationListener.NotifItem item) {
+                handler.post(() -> {
+                    if (isPcModeActive()) showNotificationBanner(item);
+                    if (isOverlayAttached && "notif_center".equals(activePopupTag)) refreshNotificationCenterList();
+                });
+            }
+
+            @Override
+            public void onNotificationsChangedUi() {
+                handler.post(() -> {
+                    if (isOverlayAttached && "notif_center".equals(activePopupTag)) refreshNotificationCenterList();
+                });
+            }
+        });
 
         try {
             getContentResolver().registerContentObserver(Settings.System.getUriFor("zui_pc_mode"), false, pcModeObserver);
@@ -245,7 +283,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (bat != null) sysReceiver.onReceive(this, bat);
         preloadAppIndexAsync();
         handler.postDelayed(periodicRefresh, 3000);
-        Log.i(TAG, "MacMenuBarService v2.2.0 connected (Blur + Spotlight + Control Center + Auto-DPI)");
+        Log.i(TAG, "MacMenuBarService v2.3.0 connected (Launchpad + Notifications + Blur + Spotlight + Control Center)");
     }
 
     // -------------------------------------------------------------------------
@@ -501,6 +539,7 @@ public class MacMenuBarService extends AccessibilityService {
             }
         } else if (!active && isBarAttached) {
             dismissPopup();
+            dismissNotificationBanner();
             try {
                 wm.removeView(barRoot);
                 isBarAttached = false;
@@ -598,7 +637,7 @@ public class MacMenuBarService extends AccessibilityService {
         tvClock = new TextView(this);
         tvClock.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvClock.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        tvClock.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS));
+        tvClock.setOnClickListener(v -> toggleNotificationCenterDrawer());
         right.addView(tvClock);
 
         barRoot.addView(right, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1616,13 +1655,506 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private void openLaunchpad() {
+        toggleLaunchpadOverlay();
+    }
+
+    // -------------------------------------------------------------------------
+    // Fullscreen Frosted-Glass macOS Launchpad Overlay
+    // -------------------------------------------------------------------------
+
+    private void toggleLaunchpadOverlay() {
+        if (isOverlayAttached && "launchpad".equals(activePopupTag)) {
+            dismissPopup();
+            return;
+        }
+        dismissPopup();
+        dismissNotificationBanner();
+        if (cachedApps.isEmpty()) preloadAppIndexAsync();
+
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8016161A");
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setBackgroundColor(Color.parseColor(dark ? "#C40E1017" : "#D2E8EAF2"));
+        int padH = dp(isCompactPortrait ? 20 : 64);
+        root.setPadding(padH, dp(isCompactPortrait ? 48 : 54), padH, dp(36));
+        root.setClickable(true);
+        root.setOnClickListener(v -> dismissPopup());
+
+        // Centered macOS Launchpad search pill
+        LinearLayout searchPill = new LinearLayout(this);
+        searchPill.setOrientation(LinearLayout.HORIZONTAL);
+        searchPill.setGravity(Gravity.CENTER_VERTICAL);
+        searchPill.setPadding(dp(14), dp(8), dp(12), dp(8));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(Color.parseColor(dark ? "#28FFFFFF" : "#80FFFFFF"));
+        pillBg.setCornerRadius(dp(20));
+        pillBg.setStroke(Math.max(1, dp(1)), Color.parseColor(dark ? "#44FFFFFF" : "#26000000"));
+        searchPill.setBackground(pillBg);
+        searchPill.setClickable(true);
+
+        SpotlightIconView sIcon = new SpotlightIconView(this);
+        sIcon.setDark(dark);
+        LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        siLp.rightMargin = dp(9);
+        searchPill.addView(sIcon, siLp);
+
+        EditText et = new EditText(this);
+        et.setHint("Cari aplikasi...");
+        et.setHintTextColor(fgMuted);
+        et.setTextColor(fg);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        et.setSingleLine(true);
+        et.setIncludeFontPadding(false);
+        et.setGravity(Gravity.CENTER_VERTICAL);
+        et.setPadding(0, 0, 0, 0);
+        et.setBackground(null);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        et.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchPill.addView(et, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView closeX = new TextView(this);
+        closeX.setText("✕");
+        closeX.setTextColor(fgMuted);
+        closeX.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        closeX.setPadding(dp(8), 0, dp(2), 0);
+        closeX.setOnClickListener(v -> {
+            if (et.getText() != null && et.getText().length() > 0) et.setText("");
+            else dismissPopup();
+        });
+        searchPill.addView(closeX);
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(isCompactPortrait ? 280 : 320), ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.bottomMargin = dp(26);
+        root.addView(searchPill, pillLp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout gridHost = new LinearLayout(this);
+        gridHost.setOrientation(LinearLayout.VERTICAL);
+        gridHost.setClickable(true);
+        gridHost.setOnClickListener(v -> dismissPopup());
+        scroll.addView(gridHost, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final int cols = isCompactPortrait ? 4 : 6;
+        Runnable renderGrid = () -> {
+            gridHost.removeAllViews();
+            String q = (et.getText() != null) ? et.getText().toString().trim().toLowerCase(Locale.US) : "";
+            List<AppEntry> items = new ArrayList<>();
+            synchronized (cachedApps) {
+                for (AppEntry app : cachedApps) {
+                    if (q.isEmpty() || app.labelLower.contains(q) || app.pkg.toLowerCase(Locale.US).contains(q)) {
+                        items.add(app);
+                    }
+                }
+            }
+            for (int i = 0; i < items.size(); i += cols) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.bottomMargin = dp(18);
+                for (int c = 0; c < cols; c++) {
+                    int idx = i + c;
+                    if (idx < items.size()) {
+                        AppEntry app = items.get(idx);
+                        LinearLayout cell = new LinearLayout(this);
+                        cell.setOrientation(LinearLayout.VERTICAL);
+                        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                        cell.setPadding(dp(6), dp(8), dp(6), dp(8));
+                        cell.setClickable(true);
+
+                        GradientDrawable hoverBg = new GradientDrawable();
+                        hoverBg.setColor(Color.parseColor(dark ? "#22FFFFFF" : "#18000000"));
+                        hoverBg.setCornerRadius(dp(14));
+                        StateListDrawable sld = new StateListDrawable();
+                        sld.addState(new int[]{android.R.attr.state_pressed}, hoverBg);
+                        sld.addState(new int[]{android.R.attr.state_hovered}, hoverBg);
+                        cell.setBackground(sld);
+
+                        ImageView iv = new ImageView(this);
+                        if (app.icon != null) iv.setImageDrawable(app.icon);
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(54), dp(54));
+                        ivLp.bottomMargin = dp(6);
+                        cell.addView(iv, ivLp);
+
+                        TextView tv = new TextView(this);
+                        tv.setText(app.label);
+                        tv.setTextColor(fg);
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+                        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                        tv.setGravity(Gravity.CENTER);
+                        tv.setSingleLine(true);
+                        tv.setEllipsize(TextUtils.TruncateAt.END);
+                        if (dark) tv.setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#88000000"));
+                        cell.addView(tv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                        cell.setOnClickListener(v -> {
+                            dismissPopup();
+                            launchPackage(app.pkg);
+                        });
+                        row.addView(cell, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    } else {
+                        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+                    }
+                }
+                gridHost.addView(row, rLp);
+            }
+        };
+
+        renderGrid.run();
+        if (cachedApps.isEmpty()) {
+            handler.postDelayed(renderGrid, 450);
+        }
+
+        et.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { renderGrid.run(); }
+        });
+        et.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_BACK) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN;
+        enableModalBlur(lp, 48, 0.16f);
+
+        attachOverlay(root, lp, "launchpad");
+    }
+
+    // -------------------------------------------------------------------------
+    // macOS Top-Right Floating Notification Banner & Notification Center Drawer
+    // -------------------------------------------------------------------------
+
+    private void showNotificationBanner(MacNotificationListener.NotifItem item) {
+        if (item == null || !isPcModeActive()) return;
+        dismissNotificationBanner();
+
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(10), dp(10));
+        card.setBackground(makeGlassPanelDrawable(14));
+        card.setElevation(dp(18));
+        card.setClickable(true);
+
+        if (item.icon != null) {
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(item.icon);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            ilp.rightMargin = dp(10);
+            card.addView(iv, ilp);
+        }
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tTitle = new TextView(this);
+        tTitle.setText(item.title);
+        tTitle.setTextColor(fg);
+        tTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tTitle.setSingleLine(true);
+        tTitle.setEllipsize(TextUtils.TruncateAt.END);
+        topRow.addView(tTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView tTime = new TextView(this);
+        tTime.setText("sekarang");
+        tTime.setTextColor(fgMuted);
+        tTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        LinearLayout.LayoutParams tmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tmLp.leftMargin = dp(6);
+        topRow.addView(tTime, tmLp);
+        col.addView(topRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (!TextUtils.isEmpty(item.body)) {
+            TextView tBody = new TextView(this);
+            tBody.setText(item.body);
+            tBody.setTextColor(Color.parseColor(dark ? "#DCFFFFFF" : "#D416161A"));
+            tBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+            tBody.setMaxLines(2);
+            tBody.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(tBody, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        card.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView btnX = new TextView(this);
+        btnX.setText("✕");
+        btnX.setTextColor(fgMuted);
+        btnX.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btnX.setPadding(dp(8), dp(4), dp(4), dp(4));
+        btnX.setOnClickListener(v -> dismissNotificationBanner());
+        card.addView(btnX);
+
+        card.setOnClickListener(v -> {
+            dismissNotificationBanner();
+            MacNotificationListener.openNotification(this, item);
+        });
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(344),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.x = dp(12);
+        lp.y = (barParams != null ? barParams.height : dp(28)) + dp(10);
+
+        card.setAlpha(0f);
+        card.setTranslationY(-dp(12));
         try {
-            Intent i = new Intent();
-            i.setComponent(new ComponentName("com.zui.desktoplauncher", "com.zui.desktoplauncher.workmode.pcallapps.PcAllAppsActivity"));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
+            wm.addView(card, lp);
+            activeBannerView = card;
+            isBannerAttached = true;
+            card.animate().alpha(1f).translationY(0f).setDuration(220).start();
+            handler.removeCallbacks(bannerAutoHide);
+            handler.postDelayed(bannerAutoHide, 5500);
         } catch (Throwable t) {
-            performGlobalAction(GLOBAL_ACTION_HOME);
+            Log.w(TAG, "showNotificationBanner err", t);
+        }
+    }
+
+    private void dismissNotificationBanner() {
+        handler.removeCallbacks(bannerAutoHide);
+        if (isBannerAttached && activeBannerView != null) {
+            try { wm.removeView(activeBannerView); } catch (Throwable ignored) {}
+            isBannerAttached = false;
+            activeBannerView = null;
+        }
+    }
+
+    private void toggleNotificationCenterDrawer() {
+        if (isOverlayAttached && "notif_center".equals(activePopupTag)) {
+            dismissPopup();
+            return;
+        }
+        dismissPopup();
+        dismissNotificationBanner();
+
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(14), dp(14), dp(14), dp(12));
+        root.setBackground(makeGlassPanelDrawable(16));
+        root.setElevation(dp(18));
+
+        // Header: Date + Clear All button
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        SimpleDateFormat dateFmt = new SimpleDateFormat("EEEE, d MMMM", new Locale("id", "ID"));
+        TextView tvDate = new TextView(this);
+        tvDate.setText(dateFmt.format(new Date()));
+        tvDate.setTextColor(fg);
+        tvDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        tvDate.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        header.addView(tvDate, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView clearBtn = new TextView(this);
+        clearBtn.setText("Bersihkan");
+        clearBtn.setTextColor(Color.parseColor("#FF0A84FF"));
+        clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        clearBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        clearBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
+        clearBtn.setOnClickListener(v -> MacNotificationListener.clearAllDismissible());
+        header.addView(clearBtn);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.bottomMargin = dp(10);
+        root.addView(header, hLp);
+
+        // Compact Status Widget Pill
+        LinearLayout widget = new LinearLayout(this);
+        widget.setOrientation(LinearLayout.HORIZONTAL);
+        widget.setGravity(Gravity.CENTER_VERTICAL);
+        widget.setPadding(dp(10), dp(8), dp(10), dp(8));
+        widget.setBackground(makeSubCardDrawable(11, false));
+        TextView wTxt = new TextView(this);
+        String batTxt = (tvBatteryPct != null && tvBatteryPct.getText() != null) ? tvBatteryPct.getText().toString() : "100%";
+        wTxt.setText("Legion Y700 · " + getCurrentForcedDensity() + " dpi · Baterai " + batTxt);
+        wTxt.setTextColor(fgMuted);
+        wTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        widget.addView(wTxt);
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wLp.bottomMargin = dp(10);
+        root.addView(widget, wLp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        notifCenterListBox = new LinearLayout(this);
+        notifCenterListBox.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(notifCenterListBox);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int maxListH = Math.min(dp(380), (int) (dm.heightPixels * 0.52f));
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxListH));
+
+        refreshNotificationCenterList();
+
+        // Bottom link to native Android Notification Shade
+        TextView shadeLink = new TextView(this);
+        shadeLink.setText("Android Notification Shade ↗");
+        shadeLink.setGravity(Gravity.CENTER);
+        shadeLink.setTextColor(fgMuted);
+        shadeLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        shadeLink.setPadding(dp(8), dp(8), dp(8), dp(4));
+        shadeLink.setBackground(makeSubCardDrawable(9, false));
+        shadeLink.setOnClickListener(v -> {
+            dismissPopup();
+            performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
+        });
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(10);
+        root.addView(shadeLink, sLp);
+
+        int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                dp(344),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                type,
+                flags,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.x = dp(10);
+        lp.y = (barParams != null ? barParams.height : dp(28)) + dp(6);
+
+        root.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                dismissPopup();
+                return true;
+            }
+            return false;
+        });
+
+        attachOverlay(root, lp, "notif_center");
+    }
+
+    private void refreshNotificationCenterList() {
+        if (notifCenterListBox == null) return;
+        notifCenterListBox.removeAllViews();
+        boolean dark = isDarkTheme();
+        int fg = Color.parseColor(dark ? "#F5FFFFFF" : "#FF16161A");
+        int fgMuted = Color.parseColor(dark ? "#99FFFFFF" : "#8C16161A");
+
+        List<MacNotificationListener.NotifItem> items = MacNotificationListener.getSnapshot();
+        if (items.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText(MacNotificationListener.isConnected()
+                    ? "Tidak ada notifikasi baru"
+                    : "Aktifkan izin Notification Access untuk banner macOS");
+            empty.setGravity(Gravity.CENTER);
+            empty.setTextColor(fgMuted);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            empty.setPadding(dp(12), dp(36), dp(12), dp(36));
+            notifCenterListBox.addView(empty);
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        for (MacNotificationListener.NotifItem n : items) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(10), dp(9), dp(8), dp(9));
+            card.setBackground(makeSubCardDrawable(12, false));
+            card.setClickable(true);
+
+            if (n.icon != null) {
+                ImageView iv = new ImageView(this);
+                iv.setImageDrawable(n.icon);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                ilp.rightMargin = dp(9);
+                card.addView(iv, ilp);
+            }
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            TextView t1 = new TextView(this);
+            t1.setText(n.title);
+            t1.setTextColor(fg);
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            t1.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            t1.setSingleLine(true);
+            t1.setEllipsize(TextUtils.TruncateAt.END);
+            top.addView(t1, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tAge = new TextView(this);
+            long mins = Math.max(0, (now - n.postTime) / 60000L);
+            tAge.setText(mins == 0 ? "baru" : (mins < 60 ? mins + "m" : (mins / 60) + "j"));
+            tAge.setTextColor(fgMuted);
+            tAge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            top.addView(tAge);
+            col.addView(top);
+
+            if (!TextUtils.isEmpty(n.body)) {
+                TextView t2 = new TextView(this);
+                t2.setText(n.body);
+                t2.setTextColor(Color.parseColor(dark ? "#D0FFFFFF" : "#C816161A"));
+                t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.3f);
+                t2.setMaxLines(2);
+                t2.setEllipsize(TextUtils.TruncateAt.END);
+                col.addView(t2);
+            }
+            card.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (n.clearable) {
+                TextView x = new TextView(this);
+                x.setText("✕");
+                x.setTextColor(fgMuted);
+                x.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                x.setPadding(dp(8), dp(4), dp(4), dp(4));
+                x.setOnClickListener(v -> MacNotificationListener.dismissKey(n.key));
+                card.addView(x);
+            }
+
+            card.setOnClickListener(v -> {
+                dismissPopup();
+                MacNotificationListener.openNotification(this, n);
+            });
+
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cLp.bottomMargin = dp(7);
+            notifCenterListBox.addView(card, cLp);
         }
     }
 
@@ -1823,9 +2355,11 @@ public class MacMenuBarService extends AccessibilityService {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(periodicRefresh);
+        MacNotificationListener.setCallback(null);
         try { unregisterReceiver(sysReceiver); } catch (Throwable ignored) {}
         try { getContentResolver().unregisterContentObserver(pcModeObserver); } catch (Throwable ignored) {}
         dismissPopup();
+        dismissNotificationBanner();
         if (isBarAttached && barRoot != null) {
             try { wm.removeView(barRoot); } catch (Throwable ignored) {}
             isBarAttached = false;
