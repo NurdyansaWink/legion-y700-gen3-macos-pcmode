@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="pcmode_task_corner_radius">14dp</dimen>
+    <dimen name="pcmode_dcv_caption_bar_height">34dp</dimen>
+    <dimen name="work_navbar_rv_item_live_width">5dp</dimen>
+    <dimen name="work_navbar_rv_item_live_height">5dp</dimen>
+    <dimen name="work_navbar_runLine_bottom">2dp</dimen>
+    <dimen name="work_navbar_item_icon_width_height">36dp</dimen>
+    <dimen name="work_navbar_item_width">44dp</dimen>
+</resources>

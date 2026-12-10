@@ -1,0 +1,6 @@
+id=zui_macos_pcmode
+name=Legion Y700 Gen 3 macOS PC Mode
+version=v1.2.1
+versionCode=121
+author=NurdyansaWink
+description=Systemless macOS Sequoia PC Mode overlays (Traffic Lights, 36dp Dock, Cursor, Material Files Finder/Nautilus palette), 18-weight Inter font family, Auto-DPI boot sync, and Safe-Mode Boot Guard for Lenovo Legion Tab Y700 Gen 3 (TB321FU, ZUI 17.5 / Android 16).

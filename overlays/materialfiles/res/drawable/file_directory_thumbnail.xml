@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="52dp"
+    android:viewportWidth="64"
+    android:viewportHeight="52">
+    <!-- Subtle ground drop shadow -->
+    <path
+        android:fillColor="#26000000"
+        android:pathData="M11,45.5 H53 C55.2,45.5 57,43.8 57,41.8 V43.2 C57,45.4 55.2,47.2 53,47.2 H11 C8.8,47.2 7,45.4 7,43.2 V41.8 C7,43.8 8.8,45.5 11,45.5 Z" />
+    <!-- Back folder shell + top left macOS tab -->
+    <path
+        android:fillColor="#FF2D8EE8"
+        android:pathData="M10.5,7 H24.5 C26.2,7 27.6,7.8 28.6,9.2 L30.6,12 H53.5 C55.7,12 57.5,13.8 57.5,16 V41 C57.5,43.2 55.7,45 53.5,45 H10.5 C8.3,45 6.5,43.2 6.5,41 V11 C6.5,8.8 8.3,7 10.5,7 Z" />
+    <!-- Subtle tab rim highlight -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M10.5,7 H24.5 C26.2,7 27.6,7.8 28.6,9.2 L30.6,12 H53.5 C55.7,12 57.5,13.8 57.5,16 V17.2 C57.5,15 55.7,13.2 53.5,13.2 H30.2 L28.2,10.4 C27.2,9 25.9,8.2 24.3,8.2 H10.5 C8.3,8.2 6.5,10 6.5,12.2 V11 C6.5,8.8 8.3,7 10.5,7 Z" />
+    <!-- Front bright macOS Sky-Blue body -->
+    <path
+        android:fillColor="#FF5AC4FF"
+        android:pathData="M10.5,15 H53.5 C55.7,15 57.5,16.8 57.5,19 V41 C57.5,43.2 55.7,45 53.5,45 H10.5 C8.3,45 6.5,43.2 6.5,41 V19 C6.5,16.8 8.3,15 10.5,15 Z" />
+    <!-- Lower gradient depth tone -->
+    <path
+        android:fillColor="#FF3BA6F8"
+        android:pathData="M6.5,31 H57.5 V41 C57.5,43.2 55.7,45 53.5,45 H10.5 C8.3,45 6.5,43.2 6.5,41 Z"
+        android:fillAlpha="0.65" />
+    <!-- Top specular bevel highlight on front flap -->
+    <path
+        android:fillColor="#55FFFFFF"
+        android:pathData="M10.5,15 H53.5 C55.7,15 57.5,16.8 57.5,19 V20.2 C57.5,18 55.7,16.2 53.5,16.2 H10.5 C8.3,16.2 6.5,18 6.5,20.2 V19 C6.5,16.8 8.3,15 10.5,15 Z" />
+    <!-- Crisp subtle bottom crease line -->
+    <path
+        android:fillColor="#300B4A8A"
+        android:pathData="M6.5,40.5 H57.5 V41.2 C57.5,43.3 55.7,45 53.5,45 H10.5 C8.3,45 6.5,43.3 6.5,41.2 Z" />
+</vector>

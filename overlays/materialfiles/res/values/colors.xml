@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="color_surface_dark">#FF1B1D20</color>
+    <color name="color_surface_light">#FFFFFFFF</color>
+    <color name="color_primary_dark">#FF0A84FF</color>
+    <color name="color_primary_light">#FF007AFF</color>
+    <color name="color_primary_dark_black">#FF1B1D20</color>
+</resources>

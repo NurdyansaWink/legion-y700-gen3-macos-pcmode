@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="navigation_max_width">208dp</dimen>
+    <dimen name="navigation_item_horizontal_padding">10dp</dimen>
+    <dimen name="navigation_item_horizontal_padding_material3">10dp</dimen>
+    <dimen name="navigation_item_icon_padding">10dp</dimen>
+    <dimen name="navigation_item_icon_padding_material3">10dp</dimen>
+    <dimen name="icon_size">20dp</dimen>
+    <dimen name="large_icon_size">34dp</dimen>
+</resources>
