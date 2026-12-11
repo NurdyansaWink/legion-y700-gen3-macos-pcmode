@@ -93,6 +93,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ACTION_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
     private static final String ACTION_SYNC_DESKTOP_ICON_SIZE = "com.legion.macos.menubar.ACTION_SYNC_DESKTOP_ICON_SIZE";
     private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
+    private static final String KEY_TABLET_NAV_MODE = "legion_tablet_nav_mode";
     private static final String PKG_DESKTOP_LAUNCHER = "com.zui.desktoplauncher";
     private static final String PKG_MATERIAL_FILES = "me.zhanghai.android.files";
     private static final String PKG_GOOGLE_FILES = "com.google.android.apps.nbu.files";
@@ -136,24 +137,25 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.1: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.7.2: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.1: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.7.2: Loaded inside com.android.systemui");
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
+            hookTabletNavModeGuard(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.1: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.7.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
             return;
         }
         if (PKG_DESKTOP_LAUNCHER.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.1: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
+            XposedBridge.log(TAG + " v2.7.2: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
             hookDesktopLauncher(lpparam.classLoader);
         }
     }
@@ -1876,6 +1878,121 @@ public class MainHook implements IXposedHookLoadPackage {
             dock.setBackground(new LayerDrawable(new Drawable[]{blurBg, rim}));
             dock.invalidate();
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Prevents ZUI 17.5 from permanently losing Tablet Mode gesture navigation (left/right edge Back)
+     * when SystemUI restarts or reboots while in PC Mode (ZuiCentralSurfacesImpl.start overwrites
+     * zui_navi_mode_prev with 0 during PC Mode, stranding Tablet Mode in 3-button nav on exit).
+     */
+    private void hookTabletNavModeGuard(ClassLoader cl) {
+        // 1. Track user's genuine Tablet Mode navigation choice whenever not in PC Mode
+        try {
+            Class<?> nmcCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.navigationbar.NavigationModeController", cl);
+            if (nmcCls != null) {
+                XposedHelpers.findAndHookMethod(nmcCls, "setCurrentSystemNavigationMode", String.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Context ctx = sSysUiContext;
+                            if (ctx == null) {
+                                Object c = XposedHelpers.getObjectField(param.thisObject, "mContext");
+                                if (c instanceof Context) ctx = (Context) c;
+                            }
+                            if (ctx == null || isPcMode(ctx)) return;
+                            String mode = (String) param.args[0];
+                            if ("system_nav_gestural".equals(mode)) {
+                                Settings.Secure.putInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, 2);
+                            } else if ("system_nav_3buttons".equals(mode)) {
+                                Settings.Secure.putInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, 0);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook NavigationModeController err: " + t);
+        }
+
+        // 2. Stop ZuiCentralSurfacesImpl.start() from poisoning zui_navi_mode_prev=0 if SystemUI starts in PC Mode
+        try {
+            Class<?> zcsCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.statusbar.phone.ZuiCentralSurfacesImpl", cl);
+            if (zcsCls != null) {
+                XposedHelpers.findAndHookMethod(zcsCls, "start", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Context ctx = sSysUiContext;
+                            if (ctx == null) {
+                                Object c = XposedHelpers.getObjectField(param.thisObject, "mContext");
+                                if (c instanceof Context) ctx = (Context) c;
+                            }
+                            if (ctx == null) return;
+                            int savedTabNav = Settings.Secure.getInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, -1);
+                            if (isPcMode(ctx) && savedTabNav == 2) {
+                                Settings.System.putInt(ctx.getContentResolver(), "zui_navi_mode_prev", 2);
+                            } else if (!isPcMode(ctx) && savedTabNav == -1) {
+                                int curNav = Settings.Secure.getInt(ctx.getContentResolver(), "navigation_mode", 0);
+                                Settings.Secure.putInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, curNav);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook ZuiCentralSurfacesImpl.start err: " + t);
+        }
+
+        // 3. Auto-restore gestural nav when exiting PC Mode back to Tablet Mode if ZUI stranded it in 3-button mode
+        try {
+            Class<?> cbCls = XposedHelpers.findClassIfExists(
+                    "com.android.systemui.navigationbar.ZuiNavigationBarControllerImpl$3", cl);
+            if (cbCls != null) {
+                XposedHelpers.findAndHookMethod(cbCls, "onPcModeChanged", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            boolean enteringPc = Boolean.TRUE.equals(param.args[0]);
+                            Object outer = XposedHelpers.getObjectField(param.thisObject, "this$0");
+                            if (outer == null) return;
+                            Object ctxObj = XposedHelpers.getObjectField(outer, "mContext");
+                            if (!(ctxObj instanceof Context)) return;
+                            final Context ctx = (Context) ctxObj;
+                            final Object nmc = XposedHelpers.getObjectField(outer, "mNavigationModeController");
+
+                            if (enteringPc) {
+                                int savedTabNav = Settings.Secure.getInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, -1);
+                                if (savedTabNav == 2) {
+                                    Settings.System.putInt(ctx.getContentResolver(), "zui_navi_mode_prev", 2);
+                                }
+                                return;
+                            }
+
+                            // Exiting PC Mode -> verify Tablet Mode gesture nav restored cleanly
+                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                                try {
+                                    if (isPcMode(ctx)) return;
+                                    int wantNav = Settings.Secure.getInt(ctx.getContentResolver(), KEY_TABLET_NAV_MODE, -1);
+                                    int curNav = Settings.Secure.getInt(ctx.getContentResolver(), "navigation_mode", 0);
+                                    if (wantNav == 2 && curNav != 2 && nmc != null) {
+                                        XposedHelpers.callMethod(nmc, "setCurrentSystemNavigationMode", "system_nav_gestural");
+                                        Settings.Secure.putInt(ctx.getContentResolver(), "navigation_mode", 2);
+                                        Settings.System.putInt(ctx.getContentResolver(), "zui_navi_mode_prev", 2);
+                                        Settings.System.putInt(ctx.getContentResolver(), "launcher_navigation_mode", 2);
+                                        XposedBridge.log(TAG + ": Auto-restored Tablet Mode gestural navigation (left/right Back swipe)");
+                                    }
+                                } catch (Throwable ignored) {}
+                            }, 450);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked ZuiNavigationBarControllerImpl$3.onPcModeChanged (Tablet Gesture Guard)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook ZuiNavigationBarControllerImpl$3 err: " + t);
+        }
     }
 
     // =========================================================================

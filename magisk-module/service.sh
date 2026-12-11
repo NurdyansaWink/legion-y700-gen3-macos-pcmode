@@ -79,10 +79,22 @@ if [ "$PC_MODE" = "1" ]; then
             settings put global disable_window_blurs 0 >/dev/null 2>&1
             ;;
     esac
+    TAB_NAV=$(settings get secure legion_tablet_nav_mode)
+    if [ "$TAB_NAV" = "2" ]; then
+        settings put system zui_navi_mode_prev 2 >/dev/null 2>&1
+    fi
 else
     wm density 440 >/dev/null 2>&1
     settings put secure pen_floating_all 1 >/dev/null 2>&1
     settings put global disable_window_blurs 0 >/dev/null 2>&1
+    TAB_NAV=$(settings get secure legion_tablet_nav_mode)
+    CUR_NAV=$(settings get secure navigation_mode)
+    if [ "$TAB_NAV" = "2" ] && [ "$CUR_NAV" != "2" ]; then
+        cmd overlay enable-exclusive --user 0 com.android.internal.systemui.navbar.gestural >/dev/null 2>&1
+        settings put secure navigation_mode 2 >/dev/null 2>&1
+        settings put system zui_navi_mode_prev 2 >/dev/null 2>&1
+        settings put system launcher_navigation_mode 2 >/dev/null 2>&1
+    fi
 fi
 
 # Ensure suite APKs run AOT-compiled ARM64 code (eliminates recurring JIT CPU overhead)
