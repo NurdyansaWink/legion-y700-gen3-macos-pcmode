@@ -90,6 +90,15 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ACTION_TOGGLE_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
     private static final String ACTION_REFRESH_DOCK_BLUR = "com.legion.macos.hook.ACTION_REFRESH_DOCK_BLUR";
+    private static final String ACTION_SET_EXT_DISPLAY_MODE = "com.legion.macos.hook.ACTION_SET_EXT_DISPLAY_MODE";
+    // extras: "pkg" (String), "display" (int target display id)
+    private static final String ACTION_MOVE_TASK_TO_DISPLAY = "com.legion.macos.hook.ACTION_MOVE_TASK_TO_DISPLAY";
+    // Settings.Secure: "extend" (default) keeps PC Mode on the tablet and makes an HDMI/DP display a second
+    // desktop; "mirror" restores ZUI stock behaviour (PC Mode always mirrored).
+    private static final String KEY_EXT_DISPLAY_MODE = "legion_pc_external_display";
+    // Settings.Secure: "0" keeps ZUI StatusBar2/Taskbar_dp on the external display (no macOS desktop there).
+    private static final String KEY_EXT_MACOS = "legion_pc_ext_macos";
+    private static final String PKG_ZUI_TABLET_LAUNCHER = "com.zui.launcher";
     private static final String ACTION_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
     private static final String ACTION_SYNC_DESKTOP_ICON_SIZE = "com.legion.macos.menubar.ACTION_SYNC_DESKTOP_ICON_SIZE";
     private static final String KEY_DESKTOP_ICON_SIZE = "legion_desktop_icon_size";
@@ -137,25 +146,41 @@ public class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if ("android".equals(lpparam.packageName) || "system".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.2: Loaded inside system_server (" + lpparam.packageName + ")");
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside system_server (" + lpparam.packageName + ")");
             hookSystemServerPcRotation(lpparam.classLoader);
+            hookExternalDisplayInput(lpparam.classLoader);
             return;
         }
         if ("com.android.systemui".equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.2: Loaded inside com.android.systemui");
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside com.android.systemui");
+            hookProjectionExtend(lpparam.classLoader);
+            hookExternalDisplayBars();
+            hookCrossDisplayWindowDrag(lpparam.classLoader);
             hookWindowDecor(lpparam.classLoader);
             hookBarBackground(lpparam.classLoader);
             hookPcDock(lpparam.classLoader);
             hookTabletNavModeGuard(lpparam.classLoader);
+            hookTabletDockAutoHide();
+            return;
+        }
+        if (lpparam.packageName != null && lpparam.packageName.startsWith("cn.wps.moffice")) {
+            // slide shows run in the ":presentation1".. processes
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside " + lpparam.processName + " (presenter on external HDMI display)");
+            hookWpsExternalDisplay(lpparam.classLoader);
             return;
         }
         if (PKG_MATERIAL_FILES.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.2: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside " + PKG_MATERIAL_FILES + " (PC-Mode-Only Nautilus / macOS Finder + Glass Quick Look)");
             hookMaterialFilesFinderGrid(lpparam.classLoader);
             return;
         }
+        if (PKG_ZUI_TABLET_LAUNCHER.equals(lpparam.packageName)) {
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside " + PKG_ZUI_TABLET_LAUNCHER + " (hide Taskbar_dp under external macOS desktop)");
+            hookExternalDisplayBars();
+            return;
+        }
         if (PKG_DESKTOP_LAUNCHER.equals(lpparam.packageName)) {
-            XposedBridge.log(TAG + " v2.7.2: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
+            XposedBridge.log(TAG + " v2.9.8: Loaded inside " + PKG_DESKTOP_LAUNCHER + " (PC Desktop Icon Size: Small/Medium/Large)");
             hookDesktopLauncher(lpparam.classLoader);
         }
     }
@@ -452,10 +477,8 @@ public class MainHook implements IXposedHookLoadPackage {
                             if (tda == null) return;
                             Object dc = null;
                             try { dc = XposedHelpers.getObjectField(tda, "mDisplayContent"); } catch (Throwable ignored) {}
-                            if (dc != null) {
-                                int dispId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
-                                if (dispId != 0) return;
-                            }
+                            int dispId = 0;
+                            if (dc != null) dispId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
                             Object dbObj = XposedHelpers.callMethod(tda, "getBounds");
                             if (!(dbObj instanceof Rect)) return;
                             Rect db = (Rect) dbObj;
@@ -463,12 +486,13 @@ public class MainHook implements IXposedHookLoadPackage {
                             int dh = db.height();
                             if (dw <= 0 || dh <= 0) return;
 
-                            int safeLeft = 28;
-                            int safeRight = dw - 28;
-                            int safeTop = 140;       // clears 26dp macOS Top Menu Bar + 48dp auto-hide guard so Menu Bar stays visible
-                            int safeBottom = dh - 156;
-                            int maxW = (dh > dw) ? Math.round(dw * 0.90f) : (safeRight - safeLeft);
-                            int maxH = safeBottom - safeTop;
+                            int[] safe = pcSafeArea(dispId, dc, dw, dh);
+                            int safeLeft = safe[0];
+                            int safeTop = safe[1];
+                            int safeRight = safe[2];
+                            int safeBottom = safe[3];
+                            int maxW = safe[4];
+                            int maxH = safe[5];
                             if (maxW <= 200 || maxH <= 200) return;
 
                             // (a) Fresh app launch in PC Mode: convert stale inherited FULLSCREEN (1) into FREEFORM (5)
@@ -520,6 +544,252 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " LaunchParamsController hook init err: " + t);
         }
+
+        // 5. Task.reparent: a freeform window moved between tablet and external display keeps the
+        //    bounds of the old display (e.g. 2560x1600 tablet bounds overflow a 1920x1080 TV).
+        //    Fit it into the new display's menu-bar/Dock-safe area.
+        try {
+            Class<?> taskCls = XposedHelpers.findClassIfExists("com.android.server.wm.Task", cl);
+            if (taskCls != null) {
+                // display id before each (possibly nested) reparent call, per thread
+                final ThreadLocal<java.util.ArrayDeque<int[]>> dispStack =
+                        ThreadLocal.withInitial(java.util.ArrayDeque::new);
+                XposedBridge.hookAllMethods(taskCls, "reparent", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        int[] d = {-1, 0};
+                        try {
+                            d[0] = (Integer) XposedHelpers.callMethod(param.thisObject, "getDisplayId");
+                            d[1] = XposedHelpers.getIntField(XposedHelpers.callMethod(param.thisObject, "getDisplayContent"), "mBaseDisplayDensity");
+                        } catch (Throwable ignored) {}
+                        dispStack.get().push(d);
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            java.util.ArrayDeque<int[]> st = dispStack.get();
+                            int[] before = st.isEmpty() ? null : st.pop();
+                            if (!isUnderPcDesktopMode(cl)) return;
+                            Object after = XposedHelpers.callMethod(param.thisObject, "getDisplayId");
+                            if (before == null || before[0] < 0 || !(after instanceof Integer) || before[0] == (Integer) after) return;
+                            fitFreeformTaskToDisplay(cl, param.thisObject, before[1]);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " Task.reparent fit err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked Task.reparent (fit windows moved between tablet and external display)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " Task.reparent hook init err: " + t);
+        }
+
+        // 6. Cache the SystemUI move hint (Settings.Global legion_move_hint) through an observer on
+        //    a background thread, so Task.reparent never reads Settings while holding the WM lock.
+        try {
+            Class<?> wmsCls = XposedHelpers.findClassIfExists("com.android.server.wm.WindowManagerService", cl);
+            if (wmsCls != null) {
+                XposedHelpers.findAndHookMethod(wmsCls, "systemReady", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            final Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                            sWms = param.thisObject;
+                            sSysCtx = ctx;
+                            android.os.HandlerThread ht = new android.os.HandlerThread("LegionMoveHint");
+                            ht.start();
+                            Handler h = new Handler(ht.getLooper());
+                            sSysHandler = h;
+                            ContentObserver obs = new ContentObserver(h) {
+                                @Override
+                                public void onChange(boolean selfChange) {
+                                    try {
+                                        sMoveHint = Settings.Global.getString(ctx.getContentResolver(), KEY_MOVE_HINT);
+                                    } catch (Throwable ignored) {}
+                                }
+                            };
+                            ctx.getContentResolver().registerContentObserver(
+                                    Settings.Global.getUriFor(KEY_MOVE_HINT), false, obs);
+                            XposedBridge.log(TAG + ": move-hint observer registered");
+                            // a presentation still running at shutdown leaves its display id behind
+                            h.post(() -> {
+                                try {
+                                    synchronized (sPresentationWins) {
+                                        if (!sPresentationWins.isEmpty()) return;
+                                    }
+                                    String p = Settings.Global.getString(ctx.getContentResolver(), KEY_EXT_PRESENTATION);
+                                    if (p != null && !"0".equals(p.trim())) {
+                                        Settings.Global.putInt(ctx.getContentResolver(), KEY_EXT_PRESENTATION, 0);
+                                        XposedBridge.log(TAG + ": cleared stale external presentation (" + p + ")");
+                                    }
+                                } catch (Throwable ignored) {}
+                            });
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " move-hint observer err: " + t);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " WMS.systemReady hook err: " + t);
+        }
+    }
+
+    // Settings.Global, written by SystemUI right before a Shell move-to-display:
+    // "taskId,mode,a,b,grabFrac,grabDy,targetEdge,wallMillis"
+    //   mode drag:   a,b = cursor exit point on the source display as fractions of its size;
+    //                grabFrac = cursor x within the window (0..1); grabDy = cursor y below the
+    //                window top in source px (-1 unknown); targetEdge = edge it enters through.
+    //   mode anchor: a,b = target-display px of a Dock icon; the window opens just above it.
+    private static final String KEY_MOVE_HINT = "legion_move_hint";
+    private static volatile Object sWms = null;
+    private static volatile Context sSysCtx = null;
+    private static volatile Handler sSysHandler = null;
+    private static volatile String sMoveHint = null;
+    private static String sMoveHintUsed = null;
+
+    // Mouse cursor on displayId, or null. ZUI keeps one PointerController (keyed by display 0)
+    // that crosses screens, so display 0 is asked as well; any answer must sit near the edge the
+    // window entered through, which rules out coordinates of the other display.
+    private static android.graphics.PointF cursorNearEdge(ClassLoader cl, int dispId, int dw, int dh, int edge) {
+        try {
+            Class<?> ls = XposedHelpers.findClass("com.android.server.LocalServices", cl);
+            Class<?> imi = XposedHelpers.findClass("com.android.server.input.InputManagerInternal", cl);
+            Object im = XposedHelpers.callStaticMethod(ls, "getService", imi);
+            if (im == null) return null;
+            int[] ask = dispId == 0 ? new int[]{0} : new int[]{dispId, 0};
+            android.graphics.Point size = new android.graphics.Point(dw, dh);
+            float slop = 0.25f * ((edge == EDGE_LEFT || edge == EDGE_RIGHT) ? dw : dh);
+            for (int q : ask) {
+                try {
+                    Object o = XposedHelpers.callMethod(im, "getCursorPosition", q);
+                    if (!(o instanceof android.graphics.PointF)) continue;
+                    android.graphics.PointF p = (android.graphics.PointF) o;
+                    if (Float.isNaN(p.x) || Float.isNaN(p.y) || p.x < 0 || p.y < 0 || p.x > dw || p.y > dh) continue;
+                    if (edge >= 0 && !nearEdge(edge, p.x, p.y, size, slop)) continue;
+                    XposedBridge.log(TAG + ": cursor via display " + q + " = " + p.x + "," + p.y);
+                    return p;
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " cursor query err: " + t);
+        }
+        return null;
+    }
+
+    // {left, top} for a w*h window that just moved to display dispId, next to the cursor (or the
+    // Dock icon that moved it), or null without a fresh hint for this task.
+    private static int[] hintedPlacement(ClassLoader cl, Object task, int dispId, Rect db, int[] safe,
+                                         int w, int h, float scale, float dens) {
+        String hint = sMoveHint;
+        if (hint == null || hint.equals(sMoveHintUsed)) return null;
+        String[] p = hint.split(",");
+        if (p.length < 8) return null;
+        try {
+            int taskId = Integer.parseInt(p[0]);
+            if (taskId != XposedHelpers.getIntField(task, "mTaskId")) return null;
+            if (Math.abs(System.currentTimeMillis() - Long.parseLong(p[7])) > 3000) return null;
+            sMoveHintUsed = hint;
+            float a = Float.parseFloat(p[2]), b = Float.parseFloat(p[3]);
+            float grab = Float.parseFloat(p[4]), grabDy = Float.parseFloat(p[5]);
+            int edge = Integer.parseInt(p[6]);
+            int dw = db.width(), dh = db.height();
+            int left, top;
+            String how;
+            if ("anchor".equals(p[1])) {
+                left = Math.round(a - w / 2f);
+                top = b > dh / 2f ? Math.round(b - h - 10 * dens) : Math.round(b + 10 * dens);
+                how = "dock icon " + Math.round(a) + "," + Math.round(b);
+            } else {
+                float cx, cy;
+                android.graphics.PointF c = cursorNearEdge(cl, dispId, dw, dh, edge);
+                if (c != null) {
+                    cx = c.x;
+                    cy = c.y;
+                    how = "cursor";
+                } else {
+                    // the exit point, carried along the shared edge in proportion
+                    switch (edge) {
+                        case EDGE_TOP: cx = a * dw; cy = 0; break;
+                        case EDGE_BOTTOM: cx = a * dw; cy = dh - 1; break;
+                        case EDGE_LEFT: cx = 0; cy = b * dh; break;
+                        default: cx = dw - 1; cy = b * dh; break;
+                    }
+                    how = "edge map";
+                }
+                left = Math.round(cx - grab * w);
+                top = Math.round(cy - (grabDy >= 0 ? grabDy * scale : 18 * dens));
+                how += " " + Math.round(cx) + "," + Math.round(cy);
+            }
+            left = Math.max(safe[0], Math.min(left, safe[2] - w));
+            top = Math.max(safe[1], Math.min(top, safe[3] - h));
+            XposedBridge.log(TAG + ": place task " + taskId + " near " + how);
+            return new int[]{left, top};
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " move hint err: " + t);
+            return null;
+        }
+    }
+
+    // Safe workspace {left, top, right, bottom, maxW, maxH} for freeform windows in PC Mode.
+    // Display 0: macOS menu bar (+ auto-hide guard) and floating Dock of the tablet.
+    // External display: ZUI StatusBar2 (39 dp) and Taskbar_dp (60 dp) insets, which the external
+    // macOS menu bar / Dock of MacMenuBarCompanion occupy.
+    private static int[] pcSafeArea(int dispId, Object dc, int dw, int dh) {
+        if (dispId == 0) {
+            int safeLeft = 28;
+            int safeRight = dw - 28;
+            int safeTop = 140;       // clears 26dp macOS Top Menu Bar + 48dp auto-hide guard so Menu Bar stays visible
+            int safeBottom = dh - 156;
+            int maxW = (dh > dw) ? Math.round(dw * 0.90f) : (safeRight - safeLeft);
+            return new int[]{safeLeft, safeTop, safeRight, safeBottom, maxW, safeBottom - safeTop};
+        }
+        float dens = 213f / 160f;
+        try {
+            int dpi = XposedHelpers.getIntField(dc, "mBaseDisplayDensity");
+            if (dpi > 0) dens = dpi / 160f;
+        } catch (Throwable ignored) {}
+        int safeLeft = Math.round(12 * dens);
+        int safeRight = dw - safeLeft;
+        int safeTop = Math.round((39 + 8) * dens);
+        int safeBottom = dh - Math.round((60 + 6) * dens);
+        return new int[]{safeLeft, safeTop, safeRight, safeBottom, safeRight - safeLeft, safeBottom - safeTop};
+    }
+
+    // srcDensity > 0: the task just came from a display with that density; keep its size in dp
+    // (scaled to the target density), like macOS keeps a window's point size, and put it next to
+    // the cursor / Dock icon that moved it (centered without a hint).
+    private static void fitFreeformTaskToDisplay(ClassLoader cl, Object task, int srcDensity) {
+        Object wm = XposedHelpers.callMethod(task, "getWindowingMode");
+        if (!Integer.valueOf(5).equals(wm)) return;
+        Object dc = XposedHelpers.callMethod(task, "getDisplayContent");
+        if (dc == null) return;
+        int dispId = (Integer) XposedHelpers.callMethod(dc, "getDisplayId");
+        Object dbObj = XposedHelpers.callMethod(dc, "getBounds");
+        Object tbObj = XposedHelpers.callMethod(task, "getBounds");
+        if (!(dbObj instanceof Rect) || !(tbObj instanceof Rect)) return;
+        Rect db = (Rect) dbObj;
+        int[] safe = pcSafeArea(dispId, dc, db.width(), db.height());
+        Rect r = new Rect((Rect) tbObj);
+        int dstDensity = 0;
+        try { dstDensity = XposedHelpers.getIntField(dc, "mBaseDisplayDensity"); } catch (Throwable ignored) {}
+        float scale = (srcDensity > 0 && dstDensity > 0) ? dstDensity / (float) srcDensity : 1f;
+        int w = r.isEmpty() ? Math.round(db.width() * 0.72f) : Math.round(r.width() * scale);
+        int h = r.isEmpty() ? Math.round(db.height() * 0.74f) : Math.round(r.height() * scale);
+        w = Math.min(w, safe[4]);
+        h = Math.min(h, safe[5]);
+        int left = safe[0] + Math.max(0, (safe[4] - w) / 2);
+        int top = safe[1] + Math.max(0, (safe[5] - h) / 2);
+        float dens = (dstDensity > 0 ? dstDensity : 213) / 160f;
+        int[] near = hintedPlacement(cl, task, dispId, db, safe, w, h, scale, dens);
+        if (near != null) {
+            left = near[0];
+            top = near[1];
+        }
+        r.set(left, top, left + w, top + h);
+        XposedHelpers.callMethod(task, "setBounds", r);
+        XposedBridge.log(TAG + ": fitted task to display " + dispId + " -> " + r.toShortString());
     }
 
     private static boolean shouldDefaultOpenFreeformInPcMode(ClassLoader cl, Object activity, Object options) {
@@ -621,6 +891,944 @@ public class MainHook implements IXposedHookLoadPackage {
             return Settings.System.getInt(ctx.getContentResolver(), "zui_pc_mode", 0) == 1;
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    // =========================================================================
+    // PC Mode Extended Display (SystemUI): stop ZUI from forcing Mirror while PC Mode is on
+    // =========================================================================
+
+    private static boolean isPcExtendPreferred(Context ctx) {
+        try {
+            String v = Settings.Secure.getString(ctx.getContentResolver(), KEY_EXT_DISPLAY_MODE);
+            return v == null || !"mirror".equals(v.trim());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static boolean hasExternalDisplay(Context ctx) {
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm == null) return false;
+            // Same test as ZUI ProjectionManager.isHasExternalDisplay(): Display.TYPE_EXTERNAL (2) = HDMI/DP.
+            for (android.view.Display d : dm.getDisplays()) {
+                if (d == null || d.getDisplayId() == android.view.Display.DEFAULT_DISPLAY) continue;
+                Object type = XposedHelpers.callMethod(d, "getType");
+                if (type instanceof Integer && (Integer) type == 2) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // ZUI SystemUI ProjectionManager calls changeToMirrorMode() when an HDMI/DP display is added while
+    // PC Mode is on, and when PC Mode is switched on with a display attached. system_server
+    // (OVDesktopController) itself only reads zui_dp_display_pc_mode, so writing 1 here gives
+    // PC Mode on the tablet + a second ZUI desktop on the external display.
+    private void hookProjectionExtend(ClassLoader cl) {
+        try {
+            Class<?> pmCls = XposedHelpers.findClassIfExists("com.android.systemui.projection.ProjectionManager", cl);
+            if (pmCls == null) {
+                XposedBridge.log(TAG + ": ProjectionManager not found, PC Mode extend hook skipped");
+                return;
+            }
+            XposedBridge.hookAllMethods(pmCls, "changeToMirrorMode", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                        if (ctx == null || !isPcMode(ctx) || !isPcExtendPreferred(ctx)) return;
+                        if (!hasExternalDisplay(ctx)) return;
+                        Settings.System.putInt(ctx.getContentResolver(), "projection_mode_last_value", 1);
+                        Settings.System.putInt(ctx.getContentResolver(), "zui_dp_display_pc_mode", 1);
+                        param.setResult(null);
+                        XposedBridge.log(TAG + ": PC Mode + external display -> Extended (ZUI forced mirror skipped)");
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " changeToMirrorMode hook err: " + t);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked ProjectionManager.changeToMirrorMode (PC Mode Extended Display)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " hookProjectionExtend err: " + t);
+        }
+    }
+
+    // =========================================================================
+    // External display macOS desktop: hide ZUI StatusBar2 (SystemUI) and Taskbar_dp (com.zui.launcher)
+    // =========================================================================
+    // The windows stay attached (alpha 0 + not touchable), so the status/taskbar insets they provide
+    // keep apps clear of the macOS menu bar and Dock that MacMenuBarCompanion draws there.
+
+    private static volatile boolean sExtBarsHooked = false;
+    private static volatile boolean sExtBarsObserverRegistered = false;
+    private static final java.util.List<WeakReference<View>> sExtBarViews = new java.util.concurrent.CopyOnWriteArrayList<>();
+    // view -> {original alpha, original NOT_TOUCHABLE (1/0)} while hidden by us
+    private static final java.util.Map<View, float[]> sExtBarHidden = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static boolean isExtBarTitle(CharSequence t) {
+        if (t == null) return false;
+        String s = t.toString();
+        return "StatusBar2".equals(s) || "Taskbar_dp".equals(s);
+    }
+
+    private static boolean shouldHideExtBars(Context c) {
+        try {
+            if (c == null) return false;
+            android.content.ContentResolver cr = c.getContentResolver();
+            if (Settings.System.getInt(cr, "zui_pc_mode", 0) != 1) return false;
+            if ("0".equals(Settings.Secure.getString(cr, KEY_EXT_MACOS))) return false;
+            String a11y = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return a11y != null && a11y.contains("com.legion.macos.menubar/");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static void applyExtBarState(View v, WindowManager.LayoutParams lp, boolean hide) {
+        float[] orig = sExtBarHidden.get(v);
+        if (hide) {
+            if (orig == null) {
+                sExtBarHidden.put(v, new float[]{lp.alpha,
+                        (lp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0 ? 1f : 0f});
+            }
+            lp.alpha = 0f;
+            lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        } else if (orig != null) {
+            sExtBarHidden.remove(v);
+            lp.alpha = orig[0] > 0f ? orig[0] : 1f;
+            if (orig[1] == 0f) lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }
+    }
+
+    private void hookExternalDisplayBars() {
+        if (sExtBarsHooked) return;
+        sExtBarsHooked = true;
+        try {
+            Class<?> wmg = XposedHelpers.findClass("android.view.WindowManagerGlobal", null);
+            XC_MethodHook h = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length < 2) return;
+                        if (!(param.args[0] instanceof View) || !(param.args[1] instanceof WindowManager.LayoutParams)) return;
+                        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) param.args[1];
+                        if (!isExtBarTitle(lp.getTitle())) return;
+                        View v = (View) param.args[0];
+                        boolean known = false;
+                        for (WeakReference<View> r : sExtBarViews) {
+                            View k = r.get();
+                            if (k == null) sExtBarViews.remove(r);
+                            else if (k == v) known = true;
+                        }
+                        if (!known) sExtBarViews.add(new WeakReference<>(v));
+                        ensureExtBarsObserver(v.getContext());
+                        applyExtBarState(v, lp, shouldHideExtBars(v.getContext()));
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " ext bar hook err: " + t);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(wmg, "addView", h);
+            XposedBridge.hookAllMethods(wmg, "updateViewLayout", h);
+            XposedBridge.log(TAG + ": Hooked WindowManagerGlobal for external display bars (StatusBar2 / Taskbar_dp)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " hookExternalDisplayBars err: " + t);
+        }
+    }
+
+    private static void ensureExtBarsObserver(Context ctx) {
+        if (sExtBarsObserverRegistered || ctx == null) return;
+        sExtBarsObserverRegistered = true;
+        try {
+            final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            ContentObserver obs = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    for (WeakReference<View> r : sExtBarViews) {
+                        final View v = r.get();
+                        if (v == null) {
+                            sExtBarViews.remove(r);
+                            continue;
+                        }
+                        v.post(() -> {
+                            try {
+                                if (!v.isAttachedToWindow()) return;
+                                ViewGroup.LayoutParams raw = v.getLayoutParams();
+                                if (!(raw instanceof WindowManager.LayoutParams)) return;
+                                WindowManager wm = (WindowManager) v.getContext().getSystemService(Context.WINDOW_SERVICE);
+                                if (wm != null) wm.updateViewLayout(v, raw); // re-enters the hook above
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " ext bar refresh err: " + t);
+                            }
+                        });
+                    }
+                }
+            };
+            android.content.ContentResolver cr = app.getContentResolver();
+            cr.registerContentObserver(Settings.System.getUriFor("zui_pc_mode"), false, obs);
+            cr.registerContentObserver(Settings.Secure.getUriFor(KEY_EXT_MACOS), false, obs);
+            cr.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, obs);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " ext bar observer err: " + t);
+        }
+    }
+
+    // =========================================================================
+    // Cross-display window moves (SystemUI / WM Shell)
+    // =========================================================================
+    // ===== WPS Office: slide show on an external HDMI display =====
+    // WPS sends slides to a second screen only through its Miracast player, and its
+    // MiracastDeviceUitl.b()/c() accept a presentation display only when Display.getFlags() is
+    // exactly FLAG_PRESENTATION (a Wi-Fi display). A wired / dongle HDMI display also carries
+    // FLAG_SECURE | FLAG_SUPPORTS_PROTECTED_BUFFERS | FLAG_TRUSTED, so WPS never offers it. Accept
+    // any public presentation display that MediaRouter reports for live video.
+    private void hookWpsExternalDisplay(ClassLoader cl) {
+        try {
+            Class<?> u = XposedHelpers.findClassIfExists("cn.wps.moffice.util.MiracastDeviceUitl", cl);
+            if (u == null) {
+                XposedBridge.log(TAG + ": WPS MiracastDeviceUitl not found");
+                return;
+            }
+            XC_MethodHook relax = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (Boolean.TRUE.equals(param.getResult())) return;
+                        if (param.args.length != 1 || !(param.args[0] instanceof Context)) return;
+                        if (wpsHasExternalPresentationDisplay((Context) param.args[0])) param.setResult(true);
+                    } catch (Throwable ignored) {}
+                }
+            };
+            for (java.lang.reflect.Method m : u.getDeclaredMethods()) {
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) || m.getReturnType() != boolean.class) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length != 1 || pt[0] != Context.class) continue;
+                if ("b".equals(m.getName()) || "c".equals(m.getName())) XposedBridge.hookMethod(m, relax);
+            }
+            XposedBridge.log(TAG + ": Hooked WPS MiracastDeviceUitl (HDMI presentation display accepted)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " WPS hook err: " + t);
+        }
+        hookWpsPlayRedirect(cl);
+        hookWpsPresentationInsets();
+    }
+
+    // The hidden ZUI Taskbar_dp / StatusBar2 on the external display still provide their insets
+    // (they keep maximized windows clear of the macOS bar / Dock and cannot be removed after the
+    // window is added). WPS lays its slide out above the 80 px navigation inset and paints that
+    // strip dark grey. A WPS Presentation on an external display therefore sees no system insets.
+    private void hookWpsPresentationInsets() {
+        try {
+            XposedHelpers.findAndHookMethod(android.app.Dialog.class, "show", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof android.app.Presentation)) return;
+                        android.app.Presentation p = (android.app.Presentation) param.thisObject;
+                        android.view.Display d = p.getDisplay();
+                        if (d == null || d.getDisplayId() == android.view.Display.DEFAULT_DISPLAY) return;
+                        android.view.Window w = p.getWindow();
+                        if (w == null) return;
+                        View decor = w.getDecorView();
+                        final int bars = android.view.WindowInsets.Type.systemBars()
+                                | android.view.WindowInsets.Type.tappableElement()
+                                | android.view.WindowInsets.Type.mandatorySystemGestures();
+                        decor.setOnApplyWindowInsetsListener((v, ins) -> {
+                            android.view.WindowInsets s = new android.view.WindowInsets.Builder(ins)
+                                    .setInsets(bars | android.view.WindowInsets.Type.systemGestures(), android.graphics.Insets.NONE)
+                                    .setInsetsIgnoringVisibility(bars, android.graphics.Insets.NONE)
+                                    .build();
+                            return v.onApplyWindowInsets(s);
+                        });
+                        decor.requestApplyInsets();
+                        XposedBridge.log(TAG + ": WPS presentation on display " + d.getDisplayId() + ": system insets ignored");
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " WPS presentation insets err: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " WPS Dialog.show hook err: " + t);
+        }
+    }
+
+    // WPS (tablet layout) switches modes through PadSetup.b0(int mode, boolean). Play modes are
+    // bits of 0x1ff00: 0x100 slide show, 0x10000 presenter view, 0x8000 Miracast (slides on the
+    // external display, controls + notes on the tablet). The Miracast entry is hidden in the
+    // international build, so while an HDMI presentation display is attached, "Dari Awal" /
+    // "Dari Slide Saat Ini" / "Tampilan Presenter" are sent to the Miracast player instead.
+    // Settings.Global legion_wps_tv_play=0 turns this off.
+    private static final int WPS_MODE_PLAY = 0x100;
+    private static final int WPS_MODE_MIRACAST = 0x8000;
+    private static final int WPS_MODE_PRESENTER = 0x10000;
+
+    private void hookWpsPlayRedirect(ClassLoader cl) {
+        try {
+            Class<?> pad = XposedHelpers.findClassIfExists("cn.wps.moffice.presentation.setup.PadSetup", cl);
+            if (pad == null) return; // not the presentation process
+            XposedHelpers.findAndHookMethod(pad, "b0", int.class, boolean.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        int mode = (Integer) param.args[0];
+                        if (mode != WPS_MODE_PLAY && mode != WPS_MODE_PRESENTER) return;
+                        Context ctx = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                        if (ctx == null) return;
+                        if ("0".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(), "legion_wps_tv_play"))) return;
+                        if (!wpsHasExternalPresentationDisplay(ctx)) {
+                            XposedBridge.log(TAG + ": WPS play mode 0x" + Integer.toHexString(mode) + " (no external presentation display)");
+                            return;
+                        }
+                        try {
+                            Class<?> h = XposedHelpers.findClassIfExists("cn.wps.moffice.presentation.PptVariableHoster", cl);
+                            if (h != null) { java.lang.reflect.Field f = h.getDeclaredField("U0"); f.setAccessible(true); f.setBoolean(null, false); }
+                        } catch (Throwable ignored) {}
+                        param.args[0] = WPS_MODE_MIRACAST;
+                        XposedBridge.log(TAG + ": WPS play mode 0x" + Integer.toHexString(mode) + " -> Miracast player (slides on HDMI display)");
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " WPS play redirect err: " + t);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked WPS PadSetup.b0 (slide show -> external display)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " WPS PadSetup hook err: " + t);
+        }
+    }
+
+    private static boolean wpsHasExternalPresentationDisplay(Context ctx) {
+        try {
+            android.media.MediaRouter mr = (android.media.MediaRouter) ctx.getSystemService(Context.MEDIA_ROUTER_SERVICE);
+            android.media.MediaRouter.RouteInfo r = mr != null ? mr.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_VIDEO) : null;
+            android.view.Display d = r != null ? r.getPresentationDisplay() : null;
+            return d != null && d.getDisplayId() != android.view.Display.DEFAULT_DISPLAY
+                    && (d.getFlags() & android.view.Display.FLAG_PRESENTATION) != 0
+                    && (d.getFlags() & android.view.Display.FLAG_PRIVATE) == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    // ===== Tablet Dock (ZUI WorkNavLayout) auto-hide behind fullscreen apps =====
+    // MacMenuBarCompanion sets Settings.Global legion_tablet_dock_autohide=1 while an app covers
+    // the whole tablet screen (e.g. WPS presenter view), and writes legion_tablet_dock_peek (a
+    // timestamp) when the pointer touches the bottom screen edge. The Dock window is then made
+    // transparent and click-through, and shown again while the pointer is over it, like macOS.
+    private static final String KEY_TABLET_DOCK_AUTOHIDE = "legion_tablet_dock_autohide";
+    private static final String KEY_TABLET_DOCK_PEEK = "legion_tablet_dock_peek";
+    private static volatile boolean sDockAutoHide = false;
+    private static volatile boolean sDockPeek = false;
+    private static long sDockLastHover = 0;
+    private static boolean sDockAutoHideHooked = false;
+    private static final Runnable sDockPeekEnd = () -> {
+        if (android.os.SystemClock.uptimeMillis() - sDockLastHover < 600) {
+            scheduleDockPeekEnd(700);
+            return;
+        }
+        sDockPeek = false;
+        applyTabletDockWindowState();
+    };
+
+    private static View tabletDockWindowRoot() {
+        View dock = sWorkNavDock;
+        return dock != null && dock.isAttachedToWindow() ? dock.getRootView() : null;
+    }
+
+    private static void scheduleDockPeekEnd(long delay) {
+        View root = tabletDockWindowRoot();
+        if (root == null) return;
+        root.removeCallbacks(sDockPeekEnd);
+        root.postDelayed(sDockPeekEnd, delay);
+    }
+
+    private static void applyTabletDockWindowState() {
+        final View root = tabletDockWindowRoot();
+        if (root == null) return;
+        root.post(() -> {
+            try {
+                ViewGroup.LayoutParams raw = root.getLayoutParams();
+                if (!(raw instanceof WindowManager.LayoutParams)) return;
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) raw;
+                boolean hide = sDockAutoHide && !sDockPeek && isPcMode(root.getContext());
+                float alpha = hide ? 0f : 1f;
+                boolean noTouch = (lp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0;
+                if (lp.alpha == alpha && noTouch == hide) return;
+                lp.alpha = alpha;
+                if (hide) lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                else lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                WindowManager wm = (WindowManager) root.getContext().getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null) wm.updateViewLayout(root, lp);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " tablet dock state err: " + t);
+            }
+        });
+    }
+
+    private void hookTabletDockAutoHide() {
+        if (sDockAutoHideHooked) return;
+        sDockAutoHideHooked = true;
+        try {
+            // pointer over the Dock window keeps a peek open
+            XposedHelpers.findAndHookMethod(ViewGroup.class, "dispatchHoverEvent", MotionEvent.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!sDockPeek || param.thisObject != tabletDockWindowRoot()) return;
+                    MotionEvent e = (MotionEvent) param.args[0];
+                    sDockLastHover = android.os.SystemClock.uptimeMillis();
+                    if (e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) scheduleDockPeekEnd(700);
+                }
+            });
+            // ZUI re-applying the Dock window's layout must not undo the hidden state
+            Class<?> wmg = XposedHelpers.findClass("android.view.WindowManagerGlobal", null);
+            XposedBridge.hookAllMethods(wmg, "updateViewLayout", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length < 2 || param.args[0] != tabletDockWindowRoot()
+                                || !(param.args[1] instanceof WindowManager.LayoutParams)) return;
+                        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) param.args[1];
+                        boolean hide = sDockAutoHide && !sDockPeek && isPcMode(((View) param.args[0]).getContext());
+                        lp.alpha = hide ? 0f : 1f;
+                        if (hide) lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                        else lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked tablet Dock auto-hide (fullscreen apps)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " tablet dock auto-hide hook err: " + t);
+        }
+    }
+
+    // called once the Dock view exists (SystemUI)
+    private static boolean sDockObserverRegistered = false;
+    private static void ensureTabletDockObserver(Context ctx) {
+        if (sDockObserverRegistered || ctx == null) return;
+        sDockObserverRegistered = true;
+        try {
+            final android.content.ContentResolver cr = ctx.getContentResolver();
+            ContentObserver obs = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange, android.net.Uri uri) {
+                    boolean peekChanged = uri != null && uri.toString().endsWith(KEY_TABLET_DOCK_PEEK);
+                    sDockAutoHide = Settings.Global.getInt(cr, KEY_TABLET_DOCK_AUTOHIDE, 0) == 1;
+                    if (!sDockAutoHide) sDockPeek = false;
+                    if (peekChanged && sDockAutoHide && !sDockPeek) {
+                        sDockPeek = true;
+                        sDockLastHover = 0;
+                        scheduleDockPeekEnd(1500);
+                    }
+                    applyTabletDockWindowState();
+                }
+            };
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_TABLET_DOCK_AUTOHIDE), false, obs);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_TABLET_DOCK_PEEK), false, obs);
+            sDockAutoHide = Settings.Global.getInt(cr, KEY_TABLET_DOCK_AUTOHIDE, 0) == 1;
+            applyTabletDockWindowState();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " tablet dock observer err: " + t);
+        }
+    }
+
+    // ===== External display input (system_server) =====
+    // 1. Mouse -> touch for touch-only apps (games) on an external display. The TV has no touch
+    //    screen and Unity/Unreal games ignore mouse buttons, so a primary-button press inside such a
+    //    window is re-sent as a one-finger touch (drag = swipe). It runs in the accessibility input
+    //    filter of system_server (installed because MacMenuBarCompanion can perform gestures):
+    //    nothing is injected into the game's process. The window caption (top 44 dp of a freeform
+    //    task) keeps real mouse events, so moving windows between displays still works.
+    //    Settings.Global legion_mouse_to_touch "0" turns it off; legion_mouse_to_touch_apps /
+    //    legion_mouse_native_apps (comma lists) force packages on / off.
+    // 2. Presentation windows (WPS/PowerPoint slide show via android.app.Presentation) on an
+    //    external display are announced in Settings.Global legion_ext_presentation (display id, or
+    //    0) so the external macOS menu bar / Dock step aside.
+
+    private static final String KEY_MOUSE_TOUCH = "legion_mouse_to_touch";
+    private static final String KEY_MOUSE_TOUCH_APPS = "legion_mouse_to_touch_apps";
+    private static final String KEY_MOUSE_NATIVE_APPS = "legion_mouse_native_apps";
+    private static final String KEY_EXT_PRESENTATION = "legion_ext_presentation";
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> sGamePkgCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.regex.Pattern GAME_ACTIVITY = java.util.regex.Pattern.compile(
+            "(?i).*(unity|unreal|epicgames|nativeactivity|gameactivity|cocos|godot|sdlactivity).*");
+    // input filter thread only
+    private static boolean sMtActive = false;
+    private static long sMtDownTime = 0;
+    private static int sMtDisplay = -1;
+    private static final java.util.Set<Object> sPresentationWins =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    private void hookExternalDisplayInput(ClassLoader cl) {
+        try {
+            Class<?> f = XposedHelpers.findClassIfExists("com.android.server.accessibility.AccessibilityInputFilter", cl);
+            if (f != null) {
+                XposedBridge.hookAllMethods(f, "onInputEvent", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args.length < 2 || !(param.args[0] instanceof MotionEvent)) return;
+                        try {
+                            if (mouseToTouch(cl, param.thisObject, (MotionEvent) param.args[0], (Integer) param.args[1])) {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable t) {
+                            sMtActive = false;
+                            XposedBridge.log(TAG + " mouse->touch err: " + t);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked AccessibilityInputFilter (mouse -> touch for games on external display)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " mouse->touch hook err: " + t);
+        }
+        try {
+            Class<?> ws = XposedHelpers.findClassIfExists("com.android.server.wm.WindowState", cl);
+            if (ws != null) {
+                XposedBridge.hookAllConstructors(ws, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            int type = XposedHelpers.getIntField(XposedHelpers.getObjectField(param.thisObject, "mAttrs"), "type");
+                            if (type != 2037 /* TYPE_PRESENTATION (hidden) */
+                                    && type != WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION) return;
+                            int disp = (Integer) XposedHelpers.callMethod(param.thisObject, "getDisplayId");
+                            if (disp == android.view.Display.DEFAULT_DISPLAY) return;
+                            sPresentationWins.add(param.thisObject);
+                            postPresentationState(disp);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.hookAllMethods(ws, "removeImmediately", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (sPresentationWins.remove(param.thisObject) && sPresentationWins.isEmpty()) {
+                            postPresentationState(0);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": Hooked WindowState (presentation on external display)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " presentation hook err: " + t);
+        }
+    }
+
+    // called under the WM lock: write Settings on the background thread
+    private static void postPresentationState(final int disp) {
+        final Handler h = sSysHandler;
+        final Context ctx = sSysCtx;
+        if (h == null || ctx == null) return;
+        h.post(() -> {
+            try {
+                Settings.Global.putInt(ctx.getContentResolver(), KEY_EXT_PRESENTATION, disp);
+                XposedBridge.log(TAG + ": external presentation -> " + disp);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    // true: the event was replaced (converted touch sent) or swallowed
+    private static boolean mouseToTouch(ClassLoader cl, Object filter, MotionEvent e, int policy) {
+        int a = e.getActionMasked();
+        boolean mouse = e.isFromSource(android.view.InputDevice.SOURCE_MOUSE);
+        if (sMtActive) {
+            if (!mouse) return false;
+            switch (a) {
+                case MotionEvent.ACTION_MOVE:
+                    sendTouch(filter, e, MotionEvent.ACTION_MOVE, policy);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    sendTouch(filter, e, a, policy);
+                    sMtActive = false;
+                    return true;
+                case MotionEvent.ACTION_BUTTON_PRESS:
+                case MotionEvent.ACTION_BUTTON_RELEASE:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        if (a != MotionEvent.ACTION_DOWN || !mouse || e.getPointerCount() != 1
+                || (e.getButtonState() & MotionEvent.BUTTON_PRIMARY) == 0) return false;
+        int disp = displayIdOf(e);
+        if (disp == android.view.Display.DEFAULT_DISPLAY) return false;
+        Context ctx = sSysCtx;
+        if (ctx == null || "0".equals(Settings.Global.getString(ctx.getContentResolver(), KEY_MOUSE_TOUCH))) return false;
+        if (!isUnderPcDesktopMode(cl)) return false;
+        String pkg = touchOnlyAppAt(ctx, disp, e.getX(), e.getY());
+        if (pkg == null) return false;
+        sMtActive = true;
+        sMtDownTime = e.getEventTime();
+        sMtDisplay = disp;
+        sendTouch(filter, e, MotionEvent.ACTION_DOWN, policy);
+        return true;
+    }
+
+    private static void sendTouch(Object filter, MotionEvent e, int action, int policy) {
+        MotionEvent.PointerProperties pp = new MotionEvent.PointerProperties();
+        pp.id = 0;
+        pp.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
+        pc.x = e.getX();
+        pc.y = e.getY();
+        pc.pressure = action == MotionEvent.ACTION_UP ? 0f : 1f;
+        pc.size = 0.05f;
+        MotionEvent t = MotionEvent.obtain(sMtDownTime, e.getEventTime(), action, 1,
+                new MotionEvent.PointerProperties[]{pp}, new MotionEvent.PointerCoords[]{pc},
+                e.getMetaState(), 0, 1f, 1f, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                android.view.InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try { XposedHelpers.callMethod(t, "setDisplayId", sMtDisplay); } catch (Throwable ignored) {}
+        XposedHelpers.callMethod(filter, "sendInputEvent", t, policy);
+    }
+
+    // package of a touch-only app whose window content is under (x, y) on displayId, else null
+    private static String touchOnlyAppAt(Context ctx, int displayId, float x, float y) {
+        Object wms = sWms;
+        if (wms == null) return null;
+        String pkg = null, cls = null;
+        Object lock = XposedHelpers.getObjectField(wms, "mGlobalLock");
+        synchronized (lock) {
+            Object root = XposedHelpers.getObjectField(wms, "mRoot");
+            Object dc = XposedHelpers.callMethod(root, "getDisplayContent", displayId);
+            if (dc == null) return null;
+            Object win = XposedHelpers.callMethod(dc, "getTouchableWinAtPointLocked", x, y);
+            if (win == null) return null;
+            int type = XposedHelpers.getIntField(XposedHelpers.getObjectField(win, "mAttrs"), "type");
+            if (type < WindowManager.LayoutParams.FIRST_APPLICATION_WINDOW
+                    || type > WindowManager.LayoutParams.LAST_APPLICATION_WINDOW) return null;
+            Object task = XposedHelpers.callMethod(win, "getTask");
+            if (task != null && Integer.valueOf(5).equals(XposedHelpers.callMethod(task, "getWindowingMode"))) {
+                Object tb = XposedHelpers.callMethod(task, "getBounds");
+                float dens = 213f / 160f;
+                try { dens = XposedHelpers.getIntField(dc, "mBaseDisplayDensity") / 160f; } catch (Throwable ignored) {}
+                if (tb instanceof Rect && y < ((Rect) tb).top + 44 * dens) return null; // caption
+            }
+            pkg = (String) XposedHelpers.callMethod(win, "getOwningPackage");
+            Object ar = XposedHelpers.getObjectField(win, "mActivityRecord");
+            if (ar != null) {
+                Object cn = XposedHelpers.getObjectField(ar, "mActivityComponent");
+                if (cn instanceof ComponentName) cls = ((ComponentName) cn).getClassName();
+            }
+        }
+        return pkg != null && isTouchOnlyApp(ctx, pkg, cls) ? pkg : null;
+    }
+
+    private static boolean inList(String list, String pkg) {
+        if (list == null || list.isEmpty()) return false;
+        for (String p : list.split(",")) if (pkg.equals(p.trim())) return true;
+        return false;
+    }
+
+    private static boolean isTouchOnlyApp(Context ctx, String pkg, String cls) {
+        android.content.ContentResolver cr = ctx.getContentResolver();
+        if (inList(Settings.Global.getString(cr, KEY_MOUSE_NATIVE_APPS), pkg)) return false;
+        if (inList(Settings.Global.getString(cr, KEY_MOUSE_TOUCH_APPS), pkg)) return true;
+        Boolean c = sGamePkgCache.get(pkg);
+        if (c == null) {
+            boolean game = false;
+            try {
+                android.content.pm.ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(pkg, 0);
+                game = ai.category == android.content.pm.ApplicationInfo.CATEGORY_GAME
+                        || (ai.flags & android.content.pm.ApplicationInfo.FLAG_IS_GAME) != 0;
+            } catch (Throwable ignored) {}
+            if (!game && cls != null) game = GAME_ACTIVITY.matcher(cls).matches();
+            c = game;
+            sGamePkgCache.put(pkg, c);
+            XposedBridge.log(TAG + ": " + pkg + " touch-only=" + game + " (" + cls + ")");
+        }
+        return c;
+    }
+
+    // A PC Mode window dragged by its caption onto the screen edge that faces the other display
+    // (Settings.Global extend_screen_position: 0 right, 1 left, 2 below, 3 above the tablet) moves
+    // there through DesktopTasksController.moveToNextDisplay(), i.e. the Shell's own animated
+    // move-to-display transition. system_server's Task.reparent hook then sizes and centers it.
+
+    private static volatile Object sDesktopTasksController = null;
+    private static final java.util.Map<Object, float[]> sDragLastMove =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final java.util.Map<Object, Integer> sDragPendingCross =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final java.util.Map<Object, float[]> sDragDown =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    // see KEY_MOVE_HINT; read by the system_server Task.reparent fit
+    private static void writeMoveHint(Context ctx, int taskId, String mode, float a, float b,
+                                      float grabFrac, float grabDy, int targetEdge) {
+        try {
+            Settings.Global.putString(ctx.getContentResolver(), KEY_MOVE_HINT,
+                    taskId + "," + mode + "," + a + "," + b + "," + grabFrac + "," + grabDy + ","
+                            + targetEdge + "," + System.currentTimeMillis());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " move hint write err: " + t);
+        }
+    }
+
+    private static int oppositeEdge(int edge) {
+        switch (edge) {
+            case EDGE_LEFT: return EDGE_RIGHT;
+            case EDGE_RIGHT: return EDGE_LEFT;
+            case EDGE_TOP: return EDGE_BOTTOM;
+            default: return EDGE_TOP;
+        }
+    }
+
+    private static final int EDGE_LEFT = 0, EDGE_TOP = 1, EDGE_RIGHT = 2, EDGE_BOTTOM = 3;
+
+    private static int crossEdgeForDisplay(Context ctx, int displayId) {
+        int pos = 3;
+        try { pos = Settings.Global.getInt(ctx.getContentResolver(), "extend_screen_position", 3); } catch (Throwable ignored) {}
+        int tabletEdge;
+        switch (pos) {
+            case 0: tabletEdge = EDGE_RIGHT; break;
+            case 1: tabletEdge = EDGE_LEFT; break;
+            case 2: tabletEdge = EDGE_BOTTOM; break;
+            default: tabletEdge = EDGE_TOP; break;
+        }
+        if (displayId == android.view.Display.DEFAULT_DISPLAY) return tabletEdge;
+        switch (tabletEdge) {
+            case EDGE_RIGHT: return EDGE_LEFT;
+            case EDGE_LEFT: return EDGE_RIGHT;
+            case EDGE_BOTTOM: return EDGE_TOP;
+            default: return EDGE_BOTTOM;
+        }
+    }
+
+    private static boolean isExtendedPcDesktop(Context ctx) {
+        try {
+            return ctx != null && isPcMode(ctx)
+                    && Settings.System.getInt(ctx.getContentResolver(), "zui_dp_display_pc_mode", 0) == 1
+                    && hasExternalDisplay(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static android.graphics.Point displaySizeOf(Context ctx, int displayId) {
+        android.graphics.Point p = new android.graphics.Point();
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = dm != null ? dm.getDisplay(displayId) : null;
+            if (d != null) d.getRealSize(p);
+        } catch (Throwable ignored) {}
+        return p;
+    }
+
+    private static boolean nearEdge(int edge, float x, float y, android.graphics.Point size, float slop) {
+        if (size.x <= 0 || size.y <= 0) return false;
+        switch (edge) {
+            case EDGE_LEFT: return x <= slop;
+            case EDGE_RIGHT: return x >= size.x - 1 - slop;
+            case EDGE_TOP: return y <= slop;
+            default: return y >= size.y - 1 - slop;
+        }
+    }
+
+    // Copy of an ACTION_UP with its raw position pulled 22% into the display, so the Shell's own
+    // drop handling at that edge (fullscreen / tiling indicator) does not run before the move.
+    private static MotionEvent inwardCopy(MotionEvent e, int edge, android.graphics.Point size) {
+        float dx = 0, dy = 0;
+        if (edge == EDGE_LEFT) dx = size.x * 0.22f;
+        else if (edge == EDGE_RIGHT) dx = -size.x * 0.22f;
+        else if (edge == EDGE_TOP) dy = size.y * 0.22f;
+        else dy = -size.y * 0.22f;
+        int n = e.getPointerCount();
+        MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
+        MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
+        for (int i = 0; i < n; i++) {
+            pp[i] = new MotionEvent.PointerProperties();
+            e.getPointerProperties(i, pp[i]);
+            pc[i] = new MotionEvent.PointerCoords();
+            e.getPointerCoords(i, pc[i]);
+            pc[i].x = e.getRawX(i) + dx;
+            pc[i].y = e.getRawY(i) + dy;
+        }
+        MotionEvent c = MotionEvent.obtain(e.getDownTime(), e.getEventTime(), e.getAction(), n, pp, pc,
+                e.getMetaState(), e.getButtonState(), e.getXPrecision(), e.getYPrecision(),
+                e.getDeviceId(), e.getEdgeFlags(), e.getSource(), e.getFlags());
+        try { XposedHelpers.callMethod(c, "setDisplayId", displayIdOf(e)); } catch (Throwable ignored) {}
+        return c;
+    }
+
+    // InputEvent.getDisplayId() is hidden in the public SDK
+    private static int displayIdOf(MotionEvent e) {
+        try {
+            return (Integer) XposedHelpers.callMethod(e, "getDisplayId");
+        } catch (Throwable t) {
+            return android.view.Display.DEFAULT_DISPLAY;
+        }
+    }
+
+    private static void runOnShellMain(Runnable r, long delayMs) {
+        try {
+            Object ctrl = sDesktopTasksController;
+            Object transitions = ctrl != null ? XposedHelpers.getObjectField(ctrl, "transitions") : null;
+            Object exec = transitions != null ? XposedHelpers.getObjectField(transitions, "mMainExecutor") : null;
+            if (exec != null) {
+                try {
+                    XposedHelpers.callMethod(exec, "executeDelayed", r, delayMs);
+                } catch (Throwable t) {
+                    XposedHelpers.callMethod(exec, "execute", r);
+                }
+                return;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " shell executor err: " + t);
+        }
+        new Handler(Looper.getMainLooper()).postDelayed(r, delayMs);
+    }
+
+    private static boolean moveTaskToNextDisplay(int taskId, long delayMs) {
+        final Object ctrl = sDesktopTasksController;
+        if (ctrl == null || taskId < 0) return false;
+        runOnShellMain(() -> {
+            try {
+                XposedHelpers.callMethod(ctrl, "moveToNextDisplay", taskId);
+                XposedBridge.log(TAG + ": moveToNextDisplay task " + taskId);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " moveToNextDisplay err: " + t);
+            }
+        }, delayMs);
+        return true;
+    }
+
+    private void hookCrossDisplayWindowDrag(ClassLoader cl) {
+        try {
+            Class<?> dtc = XposedHelpers.findClassIfExists("com.android.wm.shell.desktopmode.DesktopTasksController", cl);
+            if (dtc != null) {
+                XposedBridge.hookAllConstructors(dtc, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        sDesktopTasksController = param.thisObject;
+                    }
+                });
+            }
+            Class<?> lis = XposedHelpers.findClassIfExists(
+                    "com.android.wm.shell.windowdecor.DesktopModeWindowDecorViewModel$DesktopModeTouchEventListener", cl);
+            if (lis == null) {
+                XposedBridge.log(TAG + ": DesktopModeTouchEventListener not found, cross-display drag skipped");
+                return;
+            }
+            XposedBridge.hookAllMethods(lis, "handleMotionEvent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        int idx = -1;
+                        for (int i = 0; i < param.args.length; i++) {
+                            if (param.args[i] instanceof MotionEvent) { idx = i; break; }
+                        }
+                        if (idx < 0) return;
+                        MotionEvent e = (MotionEvent) param.args[idx];
+                        Object l = param.thisObject;
+                        int a = e.getActionMasked();
+                        if (a == MotionEvent.ACTION_DOWN) {
+                            sDragLastMove.remove(l);
+                            sDragDown.put(l, new float[]{e.getRawX(), e.getRawY()});
+                            return;
+                        }
+                        if (a == MotionEvent.ACTION_MOVE) {
+                            sDragLastMove.put(l, new float[]{e.getRawX(), e.getRawY(), displayIdOf(e)});
+                            return;
+                        }
+                        if (a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL) return;
+                        float[] last = sDragLastMove.remove(l);
+                        if (!XposedHelpers.getBooleanField(l, "mIsDragging")) return;
+                        Object vm = XposedHelpers.getObjectField(l, "this$0");
+                        Context ctx = (Context) XposedHelpers.getObjectField(vm, "mContext");
+                        if (!isExtendedPcDesktop(ctx)) return;
+                        float x, y;
+                        int disp;
+                        float slop;
+                        if (a == MotionEvent.ACTION_UP) {
+                            x = e.getRawX();
+                            y = e.getRawY();
+                            disp = displayIdOf(e);
+                            slop = 10f;
+                        } else {
+                            if (last == null) return;
+                            x = last[0];
+                            y = last[1];
+                            disp = (int) last[2];
+                            slop = 48f;
+                        }
+                        int edge = crossEdgeForDisplay(ctx, disp);
+                        android.graphics.Point size = displaySizeOf(ctx, disp);
+                        if (!nearEdge(edge, x, y, size, slop)) return;
+                        int taskId = XposedHelpers.getIntField(l, "mTaskId");
+                        // where the caption was grabbed, so the window lands under the cursor
+                        float grab = 0.5f, grabDy = -1f;
+                        float[] down = sDragDown.get(l);
+                        Object ib = XposedHelpers.getObjectField(l, "mOnDragStartInitialBounds");
+                        if (down != null && ib instanceof Rect && !((Rect) ib).isEmpty()) {
+                            Rect b = (Rect) ib;
+                            grab = Math.max(0.05f, Math.min(0.95f, (down[0] - b.left) / b.width()));
+                            grabDy = Math.max(0f, Math.min(b.height() * 0.5f, down[1] - b.top));
+                        }
+                        writeMoveHint(ctx, taskId, "drag", x / size.x, y / size.y, grab, grabDy, oppositeEdge(edge));
+                        sDragPendingCross.put(l, taskId);
+                        if (a == MotionEvent.ACTION_UP) param.args[idx] = inwardCopy(e, edge, size);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " cross-display drag err: " + t);
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Integer taskId = sDragPendingCross.remove(param.thisObject);
+                    if (taskId != null) moveTaskToNextDisplay(taskId, 60);
+                }
+            });
+            XposedBridge.log(TAG + ": Hooked DesktopModeTouchEventListener (drag window across displays)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " hookCrossDisplayWindowDrag err: " + t);
+        }
+    }
+
+    // MacMenuBarCompanion: move an app that is already open on another display to `target`
+    // through the Shell (animated); open it there when it is not running.
+    @SuppressWarnings("deprecation")
+    // ax/ay >= 0: target-display px of the Dock icon that asked for the move.
+    private static void moveAppToDisplay(Context ctx, String pkg, int target, float ax, float ay) {
+        if (ctx == null || pkg == null || target < 0) return;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            List<android.app.ActivityManager.RunningTaskInfo> tasks = am != null ? am.getRunningTasks(40) : null;
+            if (tasks != null) {
+                for (android.app.ActivityManager.RunningTaskInfo t : tasks) {
+                    ComponentName c = t.topActivity != null ? t.topActivity : t.baseActivity;
+                    if (c == null || !pkg.equals(c.getPackageName())) continue;
+                    int disp = XposedHelpers.getIntField(t, "displayId");
+                    if (disp == target) break; // already there: just bring it up below
+                    if (ax >= 0 && ay >= 0) writeMoveHint(ctx, t.taskId, "anchor", ax, ay, 0.5f, -1f, -1);
+                    if (moveTaskToNextDisplay(t.taskId, 0)) return;
+                }
+            }
+            Intent i = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (i == null) return;
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            android.app.ActivityOptions o = android.app.ActivityOptions.makeBasic();
+            o.setLaunchDisplayId(target);
+            ctx.startActivity(i, o.toBundle());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " moveAppToDisplay err: " + t);
+        }
+    }
+
+    // Live switch requested by MacMenuBarCompanion (it stores the preference itself in Settings.Secure).
+    private static void applyExternalDisplayMode(Context ctx, String mode) {
+        try {
+            boolean extend = !"mirror".equals(mode);
+            Settings.Secure.putString(ctx.getContentResolver(), KEY_EXT_DISPLAY_MODE, extend ? "extend" : "mirror");
+            if (!hasExternalDisplay(ctx)) return;
+            int v = extend ? 1 : 0;
+            Settings.System.putInt(ctx.getContentResolver(), "projection_mode_last_value", v);
+            Settings.System.putInt(ctx.getContentResolver(), "zui_dp_display_pc_mode", v);
+            XposedBridge.log(TAG + ": External display mode -> " + (extend ? "extend" : "mirror"));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " applyExternalDisplayMode err: " + t);
         }
     }
 
@@ -1309,6 +2517,8 @@ public class MainHook implements IXposedHookLoadPackage {
             filter.addAction(ACTION_TOGGLE_PC_NOTIF_PANEL);
             filter.addAction(ACTION_EXIT_PC_MODE);
             filter.addAction(ACTION_REFRESH_DOCK_BLUR);
+            filter.addAction(ACTION_SET_EXT_DISPLAY_MODE);
+            filter.addAction(ACTION_MOVE_TASK_TO_DISPLAY);
             BroadcastReceiver rx = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, Intent intent) {
@@ -1336,6 +2546,18 @@ public class MainHook implements IXposedHookLoadPackage {
                                 applyFloatingGlassDock(dock.getContext(), dock);
                             }
                         });
+                        return;
+                    }
+                    if (ACTION_MOVE_TASK_TO_DISPLAY.equals(act)) {
+                        final String pkg = intent.getStringExtra("pkg");
+                        final int target = intent.getIntExtra("display", -1);
+                        final float ax = intent.getFloatExtra("ax", -1f), ay = intent.getFloatExtra("ay", -1f);
+                        new Handler(Looper.getMainLooper()).post(() -> moveAppToDisplay(appCtx, pkg, target, ax, ay));
+                        return;
+                    }
+                    if (ACTION_SET_EXT_DISPLAY_MODE.equals(act)) {
+                        final String mode = intent.getStringExtra("mode");
+                        new Handler(Looper.getMainLooper()).post(() -> applyExternalDisplayMode(appCtx, mode));
                         return;
                     }
                     if (!ACTION_EXIT_PC_MODE.equals(act) && !isPcMode(appCtx)) return;
@@ -1499,6 +2721,7 @@ public class MainHook implements IXposedHookLoadPackage {
         clearBackgroundsOutsideDock(topRoot, workNav, res);
         if (workNav != null) {
             sWorkNavDock = workNav;
+            ensureTabletDockObserver(workNav.getContext());
             ensurePcModeObserver(ctx);
             applyFloatingGlassDock(ctx, workNav);
             centerDockOnScreen(ctx, workNav, topRoot);

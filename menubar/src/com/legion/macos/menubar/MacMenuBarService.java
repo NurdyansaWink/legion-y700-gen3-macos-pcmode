@@ -53,6 +53,7 @@ import android.os.Parcel;
 import android.os.PowerManager;
 import android.os.StrictMode;
 import android.provider.Settings;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -94,12 +95,16 @@ import java.util.Locale;
 
 public class MacMenuBarService extends AccessibilityService {
     private static final String TAG = "MacMenuBar";
-    private static final String SUITE_VERSION = "v1.5.0 / Hook v2.7.1 / Bar v2.6.0";
+    private static final String SUITE_VERSION = "v1.6.0 / Hook v2.9.5 / Bar v2.8.4";
     private static final String ACTION_ZUI_PC_QUICK_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_QUICK_PANEL";
     private static final String ACTION_ZUI_PC_NOTIF_PANEL = "com.legion.macos.hook.ACTION_TOGGLE_PC_NOTIF_PANEL";
     private static final String ACTION_ZUI_EXIT_PC_MODE = "com.legion.macos.hook.ACTION_EXIT_PC_MODE";
     private static final String ACTION_ZUI_REFRESH_DOCK_BLUR = "com.legion.macos.hook.ACTION_REFRESH_DOCK_BLUR";
     private static final String ACTION_ZUI_SET_DESKTOP_ICON_SIZE = "com.legion.macos.hook.ACTION_SET_DESKTOP_ICON_SIZE";
+    private static final String ACTION_ZUI_SET_EXT_DISPLAY_MODE = "com.legion.macos.hook.ACTION_SET_EXT_DISPLAY_MODE";
+    private static final String KEY_EXT_DISPLAY_MODE = "legion_pc_external_display";
+    // ZUI Settings.Global: side of the tablet the external display sits on, for pointer crossing.
+    private static final String KEY_EXTEND_SCREEN_POSITION = "extend_screen_position";
     private static final String PREFS_NAME = "legion_macos_menubar";
     public static final String ACTION_TOGGLE_LAUNCHPAD = "com.legion.macos.menubar.ACTION_TOGGLE_LAUNCHPAD";
     public static final String ACTION_TOGGLE_SPOTLIGHT = "com.legion.macos.menubar.ACTION_TOGGLE_SPOTLIGHT";
@@ -171,11 +176,13 @@ public class MacMenuBarService extends AccessibilityService {
     private boolean isBarAttached = false;
     private boolean darkWallpaper = true;
     private String currentAppName = "Finder";
-    private final List<AppEntry> cachedApps = new ArrayList<>();
+    private String currentAppPkg;
+    private ExternalDesktop extDesktop;
+    final List<AppEntry> cachedApps = new ArrayList<>();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private static class AppEntry {
+    static class AppEntry {
         final String label;
         final String labelLower;
         final String pkg;
@@ -311,7 +318,7 @@ public class MacMenuBarService extends AccessibilityService {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
-    private boolean isDarkTheme() {
+    boolean isDarkTheme() {
         try {
             int ui = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
             return ui == Configuration.UI_MODE_NIGHT_YES;
@@ -392,7 +399,9 @@ public class MacMenuBarService extends AccessibilityService {
         if (screenInteractive && isRawPcModeOn()) {
             ensurePeriodicRefresh();
         }
-        Log.i(TAG, "MacMenuBarService v2.6.0 connected (Lazy Icon LruCache + Event-Driven 0-Wakeup Idle + PC Power Profiles)");
+        extDesktop = new ExternalDesktop(this, handler);
+        extDesktop.start();
+        Log.i(TAG, "MacMenuBarService v2.8.0 connected (Lazy Icon LruCache + Event-Driven 0-Wakeup Idle + PC Power Profiles + External Display macOS Desktop)");
     }
 
     // -------------------------------------------------------------------------
@@ -417,14 +426,14 @@ public class MacMenuBarService extends AccessibilityService {
             String sec = Settings.Secure.getString(getContentResolver(), KEY_PC_MODE_DPI);
             if (sec != null && !sec.trim().isEmpty()) {
                 int v = Integer.parseInt(sec.trim());
-                if (v >= 300 && v <= 480) return v;
+                if (v >= 280 && v <= 480) return v;
             }
         } catch (Throwable ignored) {}
         int local = prefs().getInt(KEY_PC_MODE_DPI, -1);
-        if (local >= 300 && local <= 480) return local;
+        if (local >= 280 && local <= 480) return local;
         try {
             int legacy = Settings.System.getInt(getContentResolver(), KEY_PC_MODE_DPI, DEFAULT_PC_MODE_DPI);
-            if (legacy >= 300 && legacy <= 480) return legacy;
+            if (legacy >= 280 && legacy <= 480) return legacy;
         } catch (Throwable ignored) {}
         return DEFAULT_PC_MODE_DPI;
     }
@@ -483,7 +492,7 @@ public class MacMenuBarService extends AccessibilityService {
     }
 
     private void setPreferredPcModeDpi(int dpi) {
-        if (dpi < 300 || dpi > 480) return;
+        if (dpi < 280 || dpi > 480) return;
         prefs().edit().putInt(KEY_PC_MODE_DPI, dpi).apply();
         try {
             Settings.Secure.putInt(getContentResolver(), KEY_PC_MODE_DPI, dpi);
@@ -620,7 +629,7 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private boolean isWindowBlurActive() {
+    boolean isWindowBlurActive() {
         try {
             return Settings.Global.getInt(getContentResolver(), "disable_window_blurs", 0) == 0;
         } catch (Throwable ignored) {
@@ -670,7 +679,7 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private boolean isPcModeActive() {
+    boolean isPcModeActive() {
         try {
             KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
             if (km != null && km.isKeyguardLocked()) return false;
@@ -697,7 +706,7 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private boolean isWifiConnected() {
+    boolean isWifiConnected() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             Network net = cm.getActiveNetwork();
@@ -892,6 +901,88 @@ public class MacMenuBarService extends AccessibilityService {
                 }
                 isBarAttached = false;
             } catch (Throwable ignored) {}
+        }
+        updateTabletDockAutoHide();
+    }
+
+    // ---- Tablet Dock auto-hide (ZuiMacOSHook hides the ZUI Dock window in SystemUI) ----
+    // An app covering the whole tablet screen (presenter view, fullscreen video, games) hides the
+    // Dock; touching the bottom screen edge with the pointer shows it again, like macOS.
+    private static final String KEY_TABLET_DOCK_AUTOHIDE = "legion_tablet_dock_autohide";
+    private static final String KEY_TABLET_DOCK_PEEK = "legion_tablet_dock_peek";
+    private Boolean dockAutoHideState = null;
+    private View dockEdgeStrip;
+    private long lastDockPeek;
+
+    private boolean appCoversWholeScreen() {
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins == null) return false;
+            android.graphics.Point size = new android.graphics.Point();
+            wm.getDefaultDisplay().getRealSize(size);
+            Rect r = new Rect();
+            for (AccessibilityWindowInfo w : wins) {
+                if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null) continue;
+                CharSequence pkgCs = root.getPackageName();
+                if (pkgCs == null) continue;
+                String pkg = pkgCs.toString();
+                if (isIgnoredPackage(pkg) || "com.zui.desktoplauncher".equals(pkg) || "com.zui.launcher".equals(pkg)) continue;
+                w.getBoundsInScreen(r);
+                if (r.top <= dp(48) && r.bottom >= size.y - dp(24) && r.width() >= size.x - dp(8)) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void updateTabletDockAutoHide() {
+        boolean hide = isPcModeActive() && appCoversWholeScreen();
+        if (dockAutoHideState == null || dockAutoHideState != hide) {
+            dockAutoHideState = hide;
+            try {
+                Settings.Global.putInt(getContentResolver(), KEY_TABLET_DOCK_AUTOHIDE, hide ? 1 : 0);
+            } catch (Throwable t) {
+                Log.w(TAG, "dock autohide write err", t);
+            }
+        }
+        setDockEdgeStrip(hide);
+    }
+
+    private void setDockEdgeStrip(boolean show) {
+        if (show && dockEdgeStrip == null) {
+            View strip = new View(this);
+            strip.setOnHoverListener((v, e) -> {
+                int a = e.getActionMasked();
+                if (a == MotionEvent.ACTION_HOVER_ENTER || a == MotionEvent.ACTION_HOVER_MOVE) {
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastDockPeek > 500) {
+                        lastDockPeek = now;
+                        try {
+                            Settings.Global.putLong(getContentResolver(), KEY_TABLET_DOCK_PEEK, System.currentTimeMillis());
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                return true;
+            });
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, dp(2),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+            lp.setTitle("LegionDockEdge");
+            try {
+                wm.addView(strip, lp);
+                dockEdgeStrip = strip;
+            } catch (Throwable t) {
+                Log.w(TAG, "dock edge strip err", t);
+            }
+        } else if (!show && dockEdgeStrip != null) {
+            try { wm.removeView(dockEdgeStrip); } catch (Throwable ignored) {}
+            dockEdgeStrip = null;
         }
     }
 
@@ -1201,10 +1292,23 @@ public class MacMenuBarService extends AccessibilityService {
 
     private void showDropdownPopup() {
         if (activeOverlayView != null && activeOverlayParams != null) {
+            View content = activeOverlayView;
+            int height = activeOverlayParams.height;
+            // Long menus (View at a high DPI) scroll instead of running off the bottom of the screen.
+            int maxH = getResources().getDisplayMetrics().heightPixels - activeOverlayParams.y - dp(8);
+            content.measure(View.MeasureSpec.makeMeasureSpec(activeOverlayParams.width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            if (maxH > 0 && content.getMeasuredHeight() > maxH) {
+                ScrollView scroll = new ScrollView(this);
+                scroll.setVerticalScrollBarEnabled(false);
+                scroll.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                content = scroll;
+                height = maxH;
+            }
             attachGlassOverlay(
-                    activeOverlayView,
+                    content,
                     activeOverlayParams.width,
-                    activeOverlayParams.height,
+                    height,
                     activeOverlayParams.gravity,
                     activeOverlayParams.x,
                     activeOverlayParams.y,
@@ -1306,6 +1410,9 @@ public class MacMenuBarService extends AccessibilityService {
         addPopupItem(menu, isAutoRotateOn() ? "✓ Auto-Rotate Aktif" : "Auto-Rotate Mati (Aktifkan)", this::toggleAutoRotate);
         addPopupDivider(menu);
         int curDpi = getPreferredPcModeDpi();
+        addPopupItem(menu, (curDpi == 280 ? "✓ " : "") + "Skala PC: 280 dpi (Ekstra Padat)", () -> setPreferredPcModeDpi(280));
+        addPopupItem(menu, (curDpi == 300 ? "✓ " : "") + "Skala PC: 300 dpi (Sangat Padat)", () -> setPreferredPcModeDpi(300));
+        addPopupItem(menu, (curDpi == 320 ? "✓ " : "") + "Skala PC: 320 dpi (Lebih Padat)", () -> setPreferredPcModeDpi(320));
         addPopupItem(menu, (curDpi == 340 ? "✓ " : "") + "Skala PC: 340 dpi (Padat 13\")", () -> setPreferredPcModeDpi(340));
         addPopupItem(menu, (curDpi == 360 ? "✓ " : "") + "Skala PC: 360 dpi (Seimbang)", () -> setPreferredPcModeDpi(360));
         addPopupItem(menu, (curDpi == 380 ? "✓ " : "") + "Skala PC: 380 dpi (Sedang)", () -> setPreferredPcModeDpi(380));
@@ -1332,7 +1439,7 @@ public class MacMenuBarService extends AccessibilityService {
 
     private void toggleWindowMenu() {
         int x = isCompactPortrait ? 110 : 192;
-        LinearLayout menu = beginDropdownPopup("window", x, 245);
+        LinearLayout menu = beginDropdownPopup("window", x, 300);
         if (menu == null) return;
         addPopupItem(menu, "Mission Control (Recent Apps)", () -> performGlobalAction(GLOBAL_ACTION_RECENTS));
         addPopupItem(menu, "Tampilkan Desktop (Home)", () -> performGlobalAction(GLOBAL_ACTION_HOME));
@@ -1345,7 +1452,84 @@ public class MacMenuBarService extends AccessibilityService {
         addPopupDivider(menu);
         addPopupItem(menu, "Navigasi Kembali (Back)", () -> performGlobalAction(GLOBAL_ACTION_BACK));
         addPopupItem(menu, "Launchpad (Semua Aplikasi)", this::openLaunchpad);
+        addPopupDivider(menu);
+        boolean extend = isExtDisplayExtendPreferred();
+        addPopupItem(menu, (extend ? "✓ " : "") + "Layar Eksternal: Extended (Desktop Kedua)", () -> setExtDisplayMode(true));
+        addPopupItem(menu, (!extend ? "✓ " : "") + "Layar Eksternal: Mirror (Cermin)", () -> setExtDisplayMode(false));
+        addPopupItem(menu, "Posisi Layar Eksternal: " + extScreenPositionLabel(getExtScreenPosition()) + " ▸",
+                this::cycleExtScreenPosition);
+        final String movePkg = currentAppPkg;
+        if (extend && extDesktop != null && extDesktop.isShown() && movePkg != null
+                && !movePkg.equals("com.zui.desktoplauncher") && !movePkg.equals("com.zui.launcher")) {
+            addPopupItem(menu, "Pindahkan " + currentAppName + " ke Layar Eksternal",
+                    () -> extDesktop.launchOnDisplay(movePkg, extDesktop.getDisplayId()));
+        }
+        boolean extMac = !"0".equals(Settings.Secure.getString(getContentResolver(), ExternalDesktop.KEY_EXT_MACOS));
+        addPopupItem(menu, (extMac ? "✓ " : "") + "Desktop macOS di Layar Eksternal", () -> {
+            try {
+                Settings.Secure.putString(getContentResolver(), ExternalDesktop.KEY_EXT_MACOS, extMac ? "0" : "1");
+            } catch (Throwable ignored) {}
+        });
         showDropdownPopup();
+    }
+
+    // --- PC Mode Extended Display (TV / projector over HDMI or USB-C DP) ---
+
+    private boolean isExtDisplayExtendPreferred() {
+        try {
+            String v = Settings.Secure.getString(getContentResolver(), KEY_EXT_DISPLAY_MODE);
+            return v == null || !"mirror".equals(v.trim());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    // The preference is stored here; the hook in SystemUI applies it live (zui_dp_display_pc_mode is
+    // a system setting this app cannot write).
+    void setExtDisplayMode(boolean extend) {
+        String mode = extend ? "extend" : "mirror";
+        try { Settings.Secure.putString(getContentResolver(), KEY_EXT_DISPLAY_MODE, mode); } catch (Throwable ignored) {}
+        try {
+            Intent i = new Intent(ACTION_ZUI_SET_EXT_DISPLAY_MODE);
+            i.setPackage("com.android.systemui");
+            i.putExtra("mode", mode);
+            sendBroadcast(i);
+        } catch (Throwable t) {
+            Log.w(TAG, "setExtDisplayMode err", t);
+        }
+    }
+
+    private int getExtScreenPosition() {
+        try {
+            return Settings.Global.getInt(getContentResolver(), KEY_EXTEND_SCREEN_POSITION, 3);
+        } catch (Throwable t) {
+            return 3;
+        }
+    }
+
+    private static String extScreenPositionLabel(int pos) {
+        switch (pos) {
+            case 0: return "Kanan";
+            case 1: return "Kiri";
+            case 2: return "Bawah";
+            default: return "Atas";
+        }
+    }
+
+    // Atas -> Kanan -> Bawah -> Kiri -> Atas (ZUI values: 0 right, 1 left, 2 down, 3 up)
+    private void cycleExtScreenPosition() {
+        int next;
+        switch (getExtScreenPosition()) {
+            case 3: next = 0; break;
+            case 0: next = 2; break;
+            case 2: next = 1; break;
+            default: next = 3; break;
+        }
+        try {
+            Settings.Global.putInt(getContentResolver(), KEY_EXTEND_SCREEN_POSITION, next);
+        } catch (Throwable t) {
+            Log.w(TAG, "cycleExtScreenPosition err", t);
+        }
     }
 
     private void addPopupItem(LinearLayout host, String text, Runnable action) {
@@ -1486,8 +1670,16 @@ public class MacMenuBarService extends AccessibilityService {
         LinearLayout dpiRow = new LinearLayout(this);
         dpiRow.setOrientation(LinearLayout.HORIZONTAL);
         int curDpi = getPreferredPcModeDpi();
-        int[] dpis = new int[]{340, 360, 380, 400, 440};
+        int[] dpis = new int[]{280, 300, 320, 340, 360, 380, 400, 440};
+        final int dpiPerRow = 4;
         for (int i = 0; i < dpis.length; i++) {
+            if (i > 0 && i % dpiPerRow == 0) {
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > dpiPerRow) rowLp.topMargin = dp(4);
+                dpiCard.addView(dpiRow, rowLp);
+                dpiRow = new LinearLayout(this);
+                dpiRow.setOrientation(LinearLayout.HORIZONTAL);
+            }
             final int d = dpis[i];
             boolean sel = (d == curDpi);
             TextView chip = new TextView(this);
@@ -1502,9 +1694,11 @@ public class MacMenuBarService extends AccessibilityService {
                 dismissPopup();
                 setPreferredPcModeDpi(d);
             });
-            dpiRow.addView(chip, makeWeightedLp(0, 1f, 0, 0, i < dpis.length - 1 ? dp(4) : 0, 0));
+            dpiRow.addView(chip, makeWeightedLp(0, 1f, 0, 0, (i % dpiPerRow) < dpiPerRow - 1 ? dp(4) : 0, 0));
         }
-        dpiCard.addView(dpiRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams lastDpiRowLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (dpis.length > dpiPerRow) lastDpiRowLp.topMargin = dp(4);
+        dpiCard.addView(dpiRow, lastDpiRowLp);
         LinearLayout.LayoutParams dpiLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dpiLp.topMargin = dp(8);
         root.addView(dpiCard, dpiLp);
@@ -1673,7 +1867,7 @@ public class MacMenuBarService extends AccessibilityService {
     // Authentic macOS Spotlight Search Modal (Apps + Inline Math + Quick Actions)
     // -------------------------------------------------------------------------
 
-    private void preloadAppIndexAsync() {
+    void preloadAppIndexAsync() {
         new Thread(() -> {
             try {
                 PackageManager pm = getPackageManager();
@@ -1793,6 +1987,9 @@ public class MacMenuBarService extends AccessibilityService {
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Control Center", "Wi-Fi, Brightness, Volume, DPI", "control center wifi bluetooth volume brightness", this::toggleControlCenterPopover);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 360 dpi (Seimbang)", "Atur kepadatan PC Mode", "360 dpi skala", () -> setPreferredPcModeDpi(360));
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 340 dpi (Padat 13\")", "Atur kepadatan PC Mode", "340 dpi skala", () -> setPreferredPcModeDpi(340));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 320 dpi (Lebih Padat)", "Atur kepadatan PC Mode", "320 dpi skala", () -> setPreferredPcModeDpi(320));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 300 dpi (Sangat Padat)", "Atur kepadatan PC Mode", "300 dpi skala", () -> setPreferredPcModeDpi(300));
+            addSpotlightActionIfMatch(resultsBox, topAction, q, "Skala 280 dpi (Ekstra Padat)", "Atur kepadatan PC Mode", "280 dpi skala", () -> setPreferredPcModeDpi(280));
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Matikan Mode PC (Mode Tablet)", "Beralih kembali ke antarmuka tablet ZUI", "tablet mode pc matikan keluar exit", this::exitPcModeToTablet);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Mode Portrait / Landscape", "Putar layar PC Mode", "portrait landscape rotasi putar", this::togglePortraitLandscape);
             addSpotlightActionIfMatch(resultsBox, topAction, q, "Dark / Light Mode", "Ganti tema sistem", "dark light tema mode", this::toggleDarkMode);
@@ -2780,6 +2977,7 @@ public class MacMenuBarService extends AccessibilityService {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (extDesktop != null) extDesktop.onConfigChanged();
         dismissPopup();
         handler.post(this::applyResponsiveLayout);
     }
@@ -2806,7 +3004,7 @@ public class MacMenuBarService extends AccessibilityService {
         if (wifiView != null) wifiView.setConnected(isWifiConnected());
     }
 
-    private boolean isIgnoredPackage(String pkg) {
+    boolean isIgnoredPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) return true;
         String p = pkg.toLowerCase(Locale.US);
         return p.equals("com.android.systemui")
@@ -2873,6 +3071,7 @@ public class MacMenuBarService extends AccessibilityService {
             if (!isIgnoredPackage(evPkg)) resolvedPkg = evPkg;
         }
         if (resolvedPkg == null) return;
+        currentAppPkg = resolvedPkg;
 
         String label = "Finder";
         if (PKG_MATERIAL_FILES.equals(resolvedPkg)) {
@@ -2902,6 +3101,7 @@ public class MacMenuBarService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event != null && extDesktop != null) extDesktop.onA11yEvent();
         if (event == null || !screenInteractive || !isRawPcModeOn()) return;
         long now = android.os.SystemClock.uptimeMillis();
         if (now - lastA11yRefreshMs >= 120L) {
@@ -2927,6 +3127,7 @@ public class MacMenuBarService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        if (extDesktop != null) extDesktop.stop();
         stopPeriodicRefresh();
         handler.removeCallbacks(iconCacheTrimRunnable);
         appIconCache.evictAll();
@@ -2950,7 +3151,7 @@ public class MacMenuBarService extends AccessibilityService {
     // Vector Menu Bar Icons (Theme-Adaptive Light & Dark)
     // -------------------------------------------------------------------------
 
-    private static class AppleLogoView extends View {
+    static class AppleLogoView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean dark = true;
         AppleLogoView(Context c) { super(c); p.setStyle(Paint.Style.FILL); }
@@ -3081,7 +3282,7 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private static class WifiIconView extends View {
+    static class WifiIconView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean connected = true;
         private boolean dark = true;
@@ -3107,7 +3308,7 @@ public class MacMenuBarService extends AccessibilityService {
         }
     }
 
-    private static class BatteryPillView extends View {
+    static class BatteryPillView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int pct = 100;
         private boolean charging = false;

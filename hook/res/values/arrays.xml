@@ -5,5 +5,7 @@
         <item>system</item>
         <item>me.zhanghai.android.files</item>
         <item>com.zui.desktoplauncher</item>
+        <item>com.zui.launcher</item>
+        <item>cn.wps.moffice_eng</item>
     </string-array>
 </resources>
