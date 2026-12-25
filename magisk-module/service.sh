@@ -6,6 +6,9 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 sleep 5
 
+# Boot reached boot_completed: clear the libinputservice boot guard (see post-fs-data.sh)
+rm -f "$MODDIR/.xcross_pending"
+
 # 1. Enable macOS RRO overlays for user 0
 for OVL in com.legion.macos.systemui.overlay com.legion.macos.cursor.overlay com.legion.macos.materialfiles.overlay; do
     cmd overlay enable --user 0 "$OVL" >/dev/null 2>&1

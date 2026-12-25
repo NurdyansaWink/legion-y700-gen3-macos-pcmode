@@ -1,6 +1,6 @@
 id=zui_macos_pcmode
 name=Legion Y700 Gen 3 macOS PC Mode
-version=v1.5.1
-versionCode=151
+version=v1.6.0
+versionCode=160
 author=NurdyansaWink
-description=Systemless macOS Sequoia PC Mode suite (Traffic Lights, 36dp Glass Dock, 18-state macOS Cursor, SurfaceFlinger GPU Blur, Inter font, Selective Non-Game Maximize Unlock, PC Desktop Icon Size, Eco/Balanced/Max Power Profiles, AOT Compilation & Safe-Mode Guard) for Lenovo Legion Tab Y700 Gen 3 (TB321FU, ZUI 17.5 / Android 16).
+description=Systemless macOS Sequoia PC Mode suite (Traffic Lights, 36dp Glass Dock, 18-state macOS Cursor, SurfaceFlinger GPU Blur, Inter font, PC Mode Extended Display (TV/projector as second desktop + cursor crossing), Selective Non-Game Maximize Unlock, PC Desktop Icon Size, Eco/Balanced/Max Power Profiles, AOT Compilation & Safe-Mode Guard) for Lenovo Legion Tab Y700 Gen 3 (TB321FU, ZUI 17.5 / Android 16).
