@@ -37,7 +37,7 @@ if [ -f /data/adb/modules/zui_macos_pcmode/backup/mostbeautiful_res.zip.orig ]; 
     chown system:system /data/system/theme/icons/mostbeautiful/res.zip
     chmod 664 /data/system/theme/icons/mostbeautiful/res.zip
 fi
-if [ -f /data/system/zui/pcmode/pcmode_app_window_config.xml ] && grep -q "zui_macos_pcmode_selective_unlock" /data/system/zui/pcmode/pcmode_app_window_config.xml 2>/dev/null; then
+if [ -f /data/system/zui/pcmode/pcmode_app_window_config.xml ] && grep -q \"zui_macos_pcmode_selective_unlock\" /data/system/zui/pcmode/pcmode_app_window_config.xml 2>/dev/null; then
     rm -f /data/system/zui/pcmode/pcmode_app_window_config.xml 2>/dev/null || true
 fi
 touch /data/adb/modules/zui_macos_pcmode/remove 2>/dev/null || true
